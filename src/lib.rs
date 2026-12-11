@@ -2,6 +2,7 @@ pub mod float;
 pub mod parser;
 
 use std::fmt::{Display, Formatter, Result as FormatResult};
+use std::ops::Range;
 
 use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,6 @@ pub use parser::{ParseError, parse_file, parse_notation};
 
 #[cfg(test)]
 mod tests;
-
-pub trait SetDebugFileName {
-    fn set_debug_file_name(&mut self, file_name: &str);
-}
 
 #[derive(Debug, Clone)]
 pub struct EFile {
@@ -83,7 +80,7 @@ pub enum QuoteKind {
     UnsyntaxSplicing,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiagnosticSpan {
     pub start_line: usize,
     pub start_column: usize,
@@ -92,9 +89,6 @@ pub struct DiagnosticSpan {
     pub end_line: usize,
     pub end_column: usize,
     pub end_offset: usize,
-
-    pub text: String,
-    pub file: Option<String>,
 }
 
 impl Delimiter {
@@ -128,33 +122,13 @@ impl QuoteKind {
     }
 }
 
-impl SetDebugFileName for EFile {
-    fn set_debug_file_name(&mut self, file_name: &str) {
-        for notation in self.notations.iter_mut() {
-            notation.set_debug_file_name(file_name);
-        }
+impl DiagnosticSpan {
+    pub fn byte_range(&self) -> Range<usize> {
+        self.start_offset..self.end_offset
     }
-}
 
-impl SetDebugFileName for ENotation {
-    fn set_debug_file_name(&mut self, file_name: &str) {
-        self.span.file = Some(file_name.to_string());
-        match &mut self.body {
-            ENotationBody::List { elements, .. }
-            | ENotationBody::Vector { elements, .. }
-            | ENotationBody::Set { elements } => {
-                for element in elements.iter_mut() {
-                    element.set_debug_file_name(file_name);
-                }
-            }
-            ENotationBody::Object { entries } => {
-                for entry in entries.iter_mut() {
-                    entry.value.set_debug_file_name(file_name);
-                }
-            }
-            ENotationBody::Quoted { notation, .. } => notation.set_debug_file_name(file_name),
-            _ => {}
-        }
+    pub fn source_text<'source>(&self, source: &'source str) -> &'source str {
+        &source[self.byte_range()]
     }
 }
 

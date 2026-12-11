@@ -327,31 +327,34 @@ fn parse_strings_in_notation() {
 
 #[test]
 fn span_tracks_line_and_column() {
-    let file = all("\n  (a\n   \"b\")");
-    let span = &file.notations[0].span;
+    let source = "\n  (a\n   \"b\")";
+    let file = all(source);
+    let span = file.notations[0].span;
     assert_eq!(
         (span.start_line, span.start_column, span.start_offset),
         (2, 3, 3)
     );
     assert_eq!((span.end_line, span.end_column), (3, 8));
-    assert_eq!(span.text, "(a\n   \"b\")");
+    assert_eq!(span.byte_range(), 3..13);
+    assert_eq!(span.source_text(source), "(a\n   \"b\")");
 }
 
 #[test]
-fn set_debug_file_name_reaches_nested_notations() {
-    use crate::SetDebugFileName;
-    let mut file = all("(a {k : 'b})");
-    file.set_debug_file_name("main.esn");
-    let ENotationBody::List { elements, .. } = &file.notations[0].body else {
+fn nested_span_source_text_uses_byte_offsets() {
+    let source = "(世界 [λ \"😇\"])";
+    let ENotationBody::List { elements, .. } = body(source) else {
         panic!("expected list");
     };
-    let ENotationBody::Object { entries } = &elements[1].body else {
-        panic!("expected object");
+    let ENotationBody::List {
+        elements: inner, ..
+    } = &elements[1].body
+    else {
+        panic!("expected inner list");
     };
-    let ENotationBody::Quoted { notation, .. } = &entries[0].value.body else {
-        panic!("expected quoted");
-    };
-    assert_eq!(notation.span.file.as_deref(), Some("main.esn"));
+    assert_eq!(elements[0].span.source_text(source), "世界");
+    assert_eq!(elements[1].span.source_text(source), "[λ \"😇\"]");
+    assert_eq!(inner[1].span.source_text(source), "\"😇\"");
+    assert_eq!(inner[1].span.start_column, 8);
 }
 
 #[test]

@@ -92,8 +92,6 @@ impl<'source> Input<'source> {
             end_line: self.line,
             end_column: self.column,
             end_offset: self.offset,
-            text: self.text_since(start).to_string(),
-            file: None,
         }
     }
 }
