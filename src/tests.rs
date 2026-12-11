@@ -1,4 +1,7 @@
-use crate::{Delimiter, EFile, ENotation, ENotationBody, QuoteKind, parse_file, parse_notation};
+use crate::{
+    Decimal, Delimiter, EFile, ENotation, ENotationBody, Float, QuoteKind, parse_file,
+    parse_notation,
+};
 
 use insta::*;
 use num_bigint::{BigInt, BigUint};
@@ -77,6 +80,60 @@ fn parse_float() {
 }
 
 #[test]
+fn parse_float_without_losing_precision() {
+    assert_snapshot!(notation("0.1000000000000000000001"), @"0.1000000000000000000001");
+    assert_snapshot!(notation("1.50"), @"1.50");
+    assert_snapshot!(notation("1_000.000_1"), @"1000.0001");
+    assert!(matches!(
+        body("-12.340"),
+        ENotationBody::Float(Float::Finite(Decimal { negative: true, significand, fraction_digits: 3 }))
+            if significand == BigUint::from(12340u32)
+    ));
+    let ENotationBody::Float(tenth) = body("0.1") else {
+        panic!("expected float");
+    };
+    assert_eq!(tenth.to_f64(), 0.1);
+}
+
+#[test]
+fn parse_special_float() {
+    assert_snapshot!(notation("+inf.0"), @"+inf.0");
+    assert_snapshot!(notation("-inf.0"), @"-inf.0");
+    assert_snapshot!(notation("+nan.0"), @"+nan.0");
+    assert_snapshot!(notation("-nan.0"), @"+nan.0");
+    assert!(matches!(
+        body("-inf.0"),
+        ENotationBody::Float(Float::NegativeInfinity)
+    ));
+    assert!(matches!(body("inf"), ENotationBody::Identifier(_)));
+    assert!(matches!(body("+inf"), ENotationBody::Identifier(_)));
+}
+
+#[test]
+fn float_from_f64_reads_back() {
+    for value in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        1.0,
+        0.1,
+        1e300,
+        1e-300,
+    ] {
+        let printed = Float::from(value).to_string();
+        let ENotationBody::Float(read_back) = body(&printed) else {
+            panic!("`{printed}` does not read back as a float");
+        };
+        let read_back = read_back.to_f64();
+        assert!(
+            read_back.to_bits() == value.to_bits() || (value.is_nan() && read_back.is_nan()),
+            "{value} printed as `{printed}` read back as {read_back}"
+        );
+    }
+}
+
+#[test]
 fn parse_character() {
     assert_snapshot!(notation("#\\c"), @r"#\c");
     assert_snapshot!(notation("#\\tab"), @r"#\tab");
@@ -110,6 +167,7 @@ fn parse_quoted_identifier() {
     assert_snapshot!(notation("|6|"), @"|6|");
     assert_snapshot!(notation("|one, two|"), @"|one, two|");
     assert_snapshot!(notation("|abc|"), @"abc");
+    assert_snapshot!(notation("|+inf.0|"), @"|+inf.0|");
     assert!(matches!(body("|6|"), ENotationBody::Identifier(name) if name == "6"));
 }
 

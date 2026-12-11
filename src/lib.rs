@@ -1,3 +1,4 @@
+pub mod float;
 pub mod parser;
 
 use std::fmt::{Display, Formatter, Result as FormatResult};
@@ -5,6 +6,7 @@ use std::fmt::{Display, Formatter, Result as FormatResult};
 use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 
+pub use float::{Decimal, Float};
 pub use parser::{ParseError, parse_file, parse_notation};
 
 #[cfg(test)]
@@ -34,7 +36,7 @@ pub enum ENotationBody {
         numerator: BigInt,
         denominator: BigUint,
     },
-    Float(f64),
+    Float(Float),
     String(String),
     Identifier(String),
     List {
@@ -180,15 +182,6 @@ fn write_character(formatter: &mut Formatter<'_>, character: char) -> FormatResu
     }
 }
 
-fn write_float(formatter: &mut Formatter<'_>, float: f64) -> FormatResult {
-    let decimal = float.to_string();
-    if float.is_finite() && !decimal.contains('.') {
-        write!(formatter, "{decimal}.0")
-    } else {
-        write!(formatter, "{decimal}")
-    }
-}
-
 fn write_string(formatter: &mut Formatter<'_>, string: &str) -> FormatResult {
     write!(formatter, "\"")?;
     for character in string.chars() {
@@ -246,7 +239,7 @@ impl Display for ENotationBody {
                 numerator,
                 denominator,
             } => write!(formatter, "{numerator}/{denominator}"),
-            ENotationBody::Float(float) => write_float(formatter, *float),
+            ENotationBody::Float(float) => write!(formatter, "{float}"),
             ENotationBody::String(string) => write_string(formatter, string),
             ENotationBody::Identifier(name) => write_identifier(formatter, name),
             ENotationBody::List {

@@ -1,5 +1,6 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
+use crate::float::Float;
 use crate::{Delimiter, DiagnosticSpan, EFile, ENotation, ENotationBody, ObjectEntry, QuoteKind};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,6 +437,7 @@ fn classify_atom(text: &str) -> AtomClass {
         NumberState::Numerator => AtomClass::Integer,
         NumberState::Denominator => AtomClass::Rational,
         NumberState::Fraction => AtomClass::Float,
+        _ if Float::is_special_literal(text) => AtomClass::Float,
         _ if text.starts_with('.') => AtomClass::LeadingDot,
         _ if text.starts_with('#') && !text.starts_with("#%") => AtomClass::UnknownHashSyntax,
         _ => AtomClass::Identifier,
@@ -465,9 +467,7 @@ fn atom(input: &mut Input) -> ParseResult<ENotationBody> {
                     .expect("denominator syntax accepted by BigUint"),
             })
         }
-        AtomClass::Float => Ok(ENotationBody::Float(
-            digits().parse().expect("float syntax accepted by f64"),
-        )),
+        AtomClass::Float => Ok(ENotationBody::Float(Float::from_literal_text(text))),
         AtomClass::LeadingDot => start.error(format!("identifier `{text}` cannot start with `.`")),
         AtomClass::UnknownHashSyntax => start.error(format!("unknown `#` syntax `{text}`")),
         AtomClass::Identifier => Ok(ENotationBody::Identifier(text.to_string())),
