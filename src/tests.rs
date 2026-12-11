@@ -402,6 +402,24 @@ fn parse_nesting_deeper_than_the_call_stack_allows_recursion() {
 }
 
 #[test]
+fn deep_notations_print_convert_and_encode_without_recursion() {
+    let depth = 5_000;
+    for (open, close) in [("(", ")"), ("#(", ")"), ("'", "")] {
+        let source = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+        let notation = notation(&source);
+        assert_eq!(notation.to_string(), source);
+        let value = notation.to_value().unwrap();
+        assert_eq!(value.to_string(), source);
+        let encoding = crate::encode_value(&value);
+        assert_eq!(encoding.len(), encode_nesting_overhead(open) * depth + 3);
+    }
+}
+
+fn encode_nesting_overhead(open: &str) -> usize {
+    if open == "'" { 1 } else { 2 }
+}
+
+#[test]
 fn parse_strings_in_notation() {
     assert_snapshot!(notation(r#"(display "hello, world!\n")"#), @r#"(display "hello, world!\n")"#);
     assert_snapshot!(all(r#"(f ";" "a)") ; done"#), @r#"(f ";" "a)")"#);

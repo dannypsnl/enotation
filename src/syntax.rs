@@ -162,16 +162,71 @@ impl Span {
     }
 }
 
-pub(crate) fn write_separated<T: Display>(
-    formatter: &mut Formatter<'_>,
-    items: &[T],
-    separator: &str,
-) -> FormatResult {
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            write!(formatter, "{separator}")?;
+pub(crate) enum Piece<'node, Node> {
+    Node(&'node Node),
+    Text(&'static str),
+    Closer(char),
+    Key(&'node str),
+}
+
+pub(crate) struct Pieces<'node, Node> {
+    stack: Vec<Piece<'node, Node>>,
+}
+
+impl<'node, Node> Pieces<'node, Node> {
+    pub(crate) fn sequence(
+        &mut self,
+        elements: impl DoubleEndedIterator<Item = &'node Node> + ExactSizeIterator,
+        closer: char,
+    ) {
+        self.stack.push(Piece::Closer(closer));
+        for (index, element) in elements.enumerate().rev() {
+            self.stack.push(Piece::Node(element));
+            if index > 0 {
+                self.stack.push(Piece::Text(" "));
+            }
         }
-        write!(formatter, "{item}")?;
+    }
+
+    pub(crate) fn object(
+        &mut self,
+        entries: impl DoubleEndedIterator<Item = (&'node str, &'node Node)> + ExactSizeIterator,
+    ) {
+        self.stack.push(Piece::Closer('}'));
+        for (index, (key, value)) in entries.enumerate().rev() {
+            self.stack.push(Piece::Node(value));
+            self.stack.push(Piece::Text(" : "));
+            self.stack.push(Piece::Key(key));
+            if index > 0 {
+                self.stack.push(Piece::Text(", "));
+            }
+        }
+    }
+
+    pub(crate) fn node(&mut self, node: &'node Node) {
+        self.stack.push(Piece::Node(node));
+    }
+}
+
+pub(crate) fn write_tree<'node, Node>(
+    formatter: &mut Formatter<'_>,
+    root: &'node Node,
+    mut write_node: impl FnMut(
+        &mut Formatter<'_>,
+        &'node Node,
+        &mut Pieces<'node, Node>,
+    ) -> FormatResult,
+) -> FormatResult {
+    let mut pieces = Pieces {
+        stack: vec![Piece::Node(root)],
+    };
+    while let Some(piece) = pieces.stack.pop() {
+        match piece {
+            Piece::Node(node) => write_node(formatter, node, &mut pieces)?,
+            Piece::Text(text) => formatter.write_str(text)?,
+            Piece::Closer(closer) => write!(formatter, "{closer}")?,
+            Piece::Key(key) => write_identifier(formatter, key)?,
+        }
     }
     Ok(())
 }
@@ -264,47 +319,58 @@ impl Display for ObjectEntry {
 
 impl Display for ENotation {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        match self {
-            ENotation::Boolean(true) => write!(formatter, "#t"),
-            ENotation::Boolean(false) => write!(formatter, "#f"),
-            ENotation::Character(character) => write_character(formatter, *character),
-            ENotation::Integer(integer) => write!(formatter, "{integer}"),
-            ENotation::Rational {
-                numerator,
-                denominator,
-            } => write!(formatter, "{numerator}/{denominator}"),
-            ENotation::Float(float) => write!(formatter, "{float}"),
-            ENotation::String(string) => write_string(formatter, string),
-            ENotation::Identifier(name) => write_identifier(formatter, name),
-            ENotation::List {
-                delimiter,
-                elements,
-            } => {
-                write!(formatter, "{}", delimiter.open())?;
-                write_separated(formatter, elements, " ")?;
-                write!(formatter, "{}", delimiter.close())
-            }
-            ENotation::Vector {
-                delimiter,
-                elements,
-            } => {
-                write!(formatter, "#{}", delimiter.open())?;
-                write_separated(formatter, elements, " ")?;
-                write!(formatter, "{}", delimiter.close())
-            }
-            ENotation::Set { elements } => {
-                write!(formatter, "#{{")?;
-                write_separated(formatter, elements, " ")?;
-                write!(formatter, "}}")
-            }
-            ENotation::Object { entries } => {
-                write!(formatter, "{{")?;
-                write_separated(formatter, entries, ", ")?;
-                write!(formatter, "}}")
-            }
-            ENotation::Quoted { kind, notation } => {
-                write!(formatter, "{}{notation}", kind.prefix())
-            }
-        }
+        write_tree(
+            formatter,
+            self,
+            |formatter, notation, pieces| match notation {
+                ENotation::Boolean(true) => write!(formatter, "#t"),
+                ENotation::Boolean(false) => write!(formatter, "#f"),
+                ENotation::Character(character) => write_character(formatter, *character),
+                ENotation::Integer(integer) => write!(formatter, "{integer}"),
+                ENotation::Rational {
+                    numerator,
+                    denominator,
+                } => write!(formatter, "{numerator}/{denominator}"),
+                ENotation::Float(float) => write!(formatter, "{float}"),
+                ENotation::String(string) => write_string(formatter, string),
+                ENotation::Identifier(name) => write_identifier(formatter, name),
+                ENotation::List {
+                    delimiter,
+                    elements,
+                } => {
+                    pieces.sequence(
+                        elements.iter().map(|element| &element.value),
+                        delimiter.close(),
+                    );
+                    write!(formatter, "{}", delimiter.open())
+                }
+                ENotation::Vector {
+                    delimiter,
+                    elements,
+                } => {
+                    pieces.sequence(
+                        elements.iter().map(|element| &element.value),
+                        delimiter.close(),
+                    );
+                    write!(formatter, "#{}", delimiter.open())
+                }
+                ENotation::Set { elements } => {
+                    pieces.sequence(elements.iter().map(|element| &element.value), '}');
+                    write!(formatter, "#{{")
+                }
+                ENotation::Object { entries } => {
+                    pieces.object(
+                        entries
+                            .iter()
+                            .map(|entry| (entry.key.value.as_str(), &entry.value.value)),
+                    );
+                    write!(formatter, "{{")
+                }
+                ENotation::Quoted { kind, notation } => {
+                    pieces.node(&notation.value);
+                    write!(formatter, "{}", kind.prefix())
+                }
+            },
+        )
     }
 }

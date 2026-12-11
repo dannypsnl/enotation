@@ -5,8 +5,8 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::parser::decimal_literal_from_text;
 use crate::syntax::{
-    DecimalLiteral, ENotation, FloatLiteral, QuoteKind, Span, Spanned, write_character,
-    write_decimal, write_identifier, write_separated, write_string,
+    DecimalLiteral, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Span, Spanned,
+    write_character, write_decimal, write_identifier, write_string, write_tree,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -180,58 +180,200 @@ fn decimal_literal_value(literal: &DecimalLiteral) -> Value {
     )
 }
 
-fn values_of(elements: &[Spanned<ENotation>]) -> Result<Vec<Value>, ValueError> {
-    elements.iter().map(Spanned::to_value).collect()
+enum ValueFrame<'notation> {
+    Sequence {
+        kind: SequenceKind,
+        remaining: std::slice::Iter<'notation, Spanned<ENotation>>,
+        values: Vec<Value>,
+    },
+    Object {
+        remaining: std::slice::Iter<'notation, ObjectEntry>,
+        object: BTreeMap<String, Value>,
+        pending_key: Option<String>,
+    },
+    Quoted {
+        kind: QuoteKind,
+        notation: Option<&'notation Spanned<ENotation>>,
+        value: Option<Value>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SequenceKind {
+    List,
+    Vector,
+    Set,
+}
+
+enum Converted<'notation> {
+    Value(Value),
+    Frame(ValueFrame<'notation>),
+}
+
+impl<'notation> ValueFrame<'notation> {
+    fn sequence(kind: SequenceKind, elements: &'notation [Spanned<ENotation>]) -> Self {
+        ValueFrame::Sequence {
+            kind,
+            remaining: elements.iter(),
+            values: Vec::with_capacity(elements.len()),
+        }
+    }
+
+    fn receive(&mut self, child: Value) {
+        match self {
+            ValueFrame::Sequence { values, .. } => values.push(child),
+            ValueFrame::Object {
+                object,
+                pending_key,
+                ..
+            } => {
+                object.insert(pending_key.take().expect("a key precedes its value"), child);
+            }
+            ValueFrame::Quoted { value, .. } => *value = Some(child),
+        }
+    }
+
+    fn next_child(&mut self) -> Result<Option<&'notation Spanned<ENotation>>, ValueError> {
+        match self {
+            ValueFrame::Sequence { remaining, .. } => Ok(remaining.next()),
+            ValueFrame::Object {
+                remaining,
+                object,
+                pending_key,
+            } => {
+                let Some(entry) = remaining.next() else {
+                    return Ok(None);
+                };
+                if object.contains_key(&entry.key.value) {
+                    return Err(ValueError {
+                        span: entry.key.span,
+                        kind: ValueErrorKind::DuplicateObjectKey {
+                            key: entry.key.value.clone(),
+                        },
+                    });
+                }
+                *pending_key = Some(entry.key.value.clone());
+                Ok(Some(&entry.value))
+            }
+            ValueFrame::Quoted { notation, .. } => Ok(notation.take()),
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            ValueFrame::Sequence {
+                kind: SequenceKind::List,
+                values,
+                ..
+            } => Value::List(values),
+            ValueFrame::Sequence {
+                kind: SequenceKind::Vector,
+                values,
+                ..
+            } => Value::Vector(values),
+            ValueFrame::Sequence {
+                kind: SequenceKind::Set,
+                values,
+                ..
+            } => Value::Set(values.into_iter().collect()),
+            ValueFrame::Object { object, .. } => Value::Object(object),
+            ValueFrame::Quoted { kind, value, .. } => Value::Quoted {
+                kind,
+                value: Box::new(value.expect("a quote receives its value before finishing")),
+            },
+        }
+    }
+}
+
+fn convert(notation: &Spanned<ENotation>) -> Result<Converted<'_>, ValueError> {
+    Ok(Converted::Value(match &notation.value {
+        ENotation::Boolean(boolean) => Value::Boolean(*boolean),
+        ENotation::Character(character) => Value::Character(*character),
+        ENotation::Integer(integer) => Value::Integer(integer.clone()),
+        ENotation::Rational {
+            numerator,
+            denominator,
+        } => match Value::rational(numerator.clone(), denominator.clone()) {
+            Some(value) => value,
+            None => {
+                return Err(ValueError {
+                    span: notation.span,
+                    kind: ValueErrorKind::ZeroDenominator,
+                });
+            }
+        },
+        ENotation::Float(FloatLiteral::Finite(decimal)) => decimal_literal_value(decimal),
+        ENotation::Float(FloatLiteral::PositiveInfinity) => Value::PositiveInfinity,
+        ENotation::Float(FloatLiteral::NegativeInfinity) => Value::NegativeInfinity,
+        ENotation::Float(FloatLiteral::NotANumber) => Value::NotANumber,
+        ENotation::String(string) => Value::String(string.clone()),
+        ENotation::Identifier(name) => Value::Identifier(name.clone()),
+        ENotation::List { elements, .. } => {
+            return Ok(Converted::Frame(ValueFrame::sequence(
+                SequenceKind::List,
+                elements,
+            )));
+        }
+        ENotation::Vector { elements, .. } => {
+            return Ok(Converted::Frame(ValueFrame::sequence(
+                SequenceKind::Vector,
+                elements,
+            )));
+        }
+        ENotation::Set { elements } => {
+            return Ok(Converted::Frame(ValueFrame::sequence(
+                SequenceKind::Set,
+                elements,
+            )));
+        }
+        ENotation::Object { entries } => {
+            return Ok(Converted::Frame(ValueFrame::Object {
+                remaining: entries.iter(),
+                object: BTreeMap::new(),
+                pending_key: None,
+            }));
+        }
+        ENotation::Quoted { kind, notation } => {
+            return Ok(Converted::Frame(ValueFrame::Quoted {
+                kind: *kind,
+                notation: Some(notation),
+                value: None,
+            }));
+        }
+    }))
 }
 
 impl Spanned<ENotation> {
     pub fn to_value(&self) -> Result<Value, ValueError> {
-        let fail = |kind| {
-            Err(ValueError {
-                span: self.span,
-                kind,
-            })
-        };
-        Ok(match &self.value {
-            ENotation::Boolean(boolean) => Value::Boolean(*boolean),
-            ENotation::Character(character) => Value::Character(*character),
-            ENotation::Integer(integer) => Value::Integer(integer.clone()),
-            ENotation::Rational {
-                numerator,
-                denominator,
-            } => match Value::rational(numerator.clone(), denominator.clone()) {
-                Some(value) => value,
-                None => return fail(ValueErrorKind::ZeroDenominator),
-            },
-            ENotation::Float(FloatLiteral::Finite(decimal)) => decimal_literal_value(decimal),
-            ENotation::Float(FloatLiteral::PositiveInfinity) => Value::PositiveInfinity,
-            ENotation::Float(FloatLiteral::NegativeInfinity) => Value::NegativeInfinity,
-            ENotation::Float(FloatLiteral::NotANumber) => Value::NotANumber,
-            ENotation::String(string) => Value::String(string.clone()),
-            ENotation::Identifier(name) => Value::Identifier(name.clone()),
-            ENotation::List { elements, .. } => Value::List(values_of(elements)?),
-            ENotation::Vector { elements, .. } => Value::Vector(values_of(elements)?),
-            ENotation::Set { elements } => Value::Set(values_of(elements)?.into_iter().collect()),
-            ENotation::Object { entries } => {
-                let mut object = BTreeMap::new();
-                for entry in entries {
-                    if object.contains_key(&entry.key.value) {
-                        return Err(ValueError {
-                            span: entry.key.span,
-                            kind: ValueErrorKind::DuplicateObjectKey {
-                                key: entry.key.value.clone(),
-                            },
-                        });
-                    }
-                    object.insert(entry.key.value.clone(), entry.value.to_value()?);
+        let mut frames: Vec<ValueFrame<'_>> = Vec::new();
+        let mut notation = self;
+        loop {
+            let mut completed = match convert(notation)? {
+                Converted::Value(value) => Some(value),
+                Converted::Frame(frame) => {
+                    frames.push(frame);
+                    None
                 }
-                Value::Object(object)
+            };
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(completed.expect("the root completes before the frames run out"));
+                };
+                if let Some(value) = completed.take() {
+                    frame.receive(value);
+                }
+                match frame.next_child()? {
+                    Some(child) => {
+                        notation = child;
+                        break;
+                    }
+                    None => {
+                        let frame = frames.pop().expect("the frame is open");
+                        completed = Some(frame.finish());
+                    }
+                }
             }
-            ENotation::Quoted { kind, notation } => Value::Quoted {
-                kind: *kind,
-                value: Box::new(notation.to_value()?),
-            },
-        })
+        }
     }
 }
 
@@ -252,18 +394,9 @@ impl Display for Rational {
     }
 }
 
-struct ObjectEntryDisplay<'value>(&'value str, &'value Value);
-
-impl Display for ObjectEntryDisplay<'_> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write_identifier(formatter, self.0)?;
-        write!(formatter, " : {}", self.1)
-    }
-}
-
 impl Display for Value {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        match self {
+        write_tree(formatter, self, |formatter, value, pieces| match value {
             Value::Boolean(true) => write!(formatter, "#t"),
             Value::Boolean(false) => write!(formatter, "#f"),
             Value::Character(character) => write_character(formatter, *character),
@@ -276,30 +409,25 @@ impl Display for Value {
             Value::String(string) => write_string(formatter, string),
             Value::Identifier(name) => write_identifier(formatter, name),
             Value::List(elements) => {
-                write!(formatter, "(")?;
-                write_separated(formatter, elements, " ")?;
-                write!(formatter, ")")
+                pieces.sequence(elements.iter(), ')');
+                write!(formatter, "(")
             }
             Value::Vector(elements) => {
-                write!(formatter, "#(")?;
-                write_separated(formatter, elements, " ")?;
-                write!(formatter, ")")
+                pieces.sequence(elements.iter(), ')');
+                write!(formatter, "#(")
             }
             Value::Set(elements) => {
-                write!(formatter, "#{{")?;
-                write_separated(formatter, &elements.iter().collect::<Vec<_>>(), " ")?;
-                write!(formatter, "}}")
+                pieces.sequence(elements.iter(), '}');
+                write!(formatter, "#{{")
             }
             Value::Object(entries) => {
-                let entries: Vec<_> = entries
-                    .iter()
-                    .map(|(key, value)| ObjectEntryDisplay(key, value))
-                    .collect();
-                write!(formatter, "{{")?;
-                write_separated(formatter, &entries, ", ")?;
-                write!(formatter, "}}")
+                pieces.object(entries.iter().map(|(key, value)| (key.as_str(), value)));
+                write!(formatter, "{{")
             }
-            Value::Quoted { kind, value } => write!(formatter, "{}{value}", kind.prefix()),
-        }
+            Value::Quoted { kind, value } => {
+                pieces.node(value);
+                write!(formatter, "{}", kind.prefix())
+            }
+        })
     }
 }

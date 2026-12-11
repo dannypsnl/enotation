@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
@@ -167,38 +168,6 @@ fn quote_kind_tag(kind: QuoteKind) -> u8 {
     TAG_FIRST_QUOTED + index as u8
 }
 
-fn encode_elements<'value>(
-    output: &mut Vec<u8>,
-    tag: u8,
-    count: usize,
-    elements: impl Iterator<Item = &'value Value>,
-) {
-    output.push(tag);
-    write_length(output, count);
-    for element in elements {
-        encode_into(element, output);
-    }
-}
-
-fn encode_set(output: &mut Vec<u8>, elements: &BTreeSet<Value>) {
-    let mut encoded_elements: Vec<Vec<u8>> = elements.iter().map(encode_value).collect();
-    encoded_elements.sort();
-    output.push(TAG_SET);
-    write_length(output, encoded_elements.len());
-    for encoded_element in encoded_elements {
-        output.extend_from_slice(&encoded_element);
-    }
-}
-
-fn encode_object(output: &mut Vec<u8>, entries: &BTreeMap<String, Value>) {
-    output.push(TAG_OBJECT);
-    write_length(output, entries.len());
-    for (key, value) in entries {
-        write_text(output, key);
-        encode_into(value, output);
-    }
-}
-
 fn encode_decimal(output: &mut Vec<u8>, decimal: &Decimal) {
     let sign = if decimal.negative {
         Sign::Minus
@@ -210,44 +179,117 @@ fn encode_decimal(output: &mut Vec<u8>, decimal: &Decimal) {
     write_signed(output, &BigInt::from_biguint(sign, decimal.digits.clone()));
 }
 
-fn encode_into(value: &Value, output: &mut Vec<u8>) {
-    match value {
-        Value::Boolean(false) => output.push(TAG_FALSE),
-        Value::Boolean(true) => output.push(TAG_TRUE),
-        Value::NotANumber => output.push(TAG_NOT_A_NUMBER),
-        Value::PositiveInfinity => output.push(TAG_POSITIVE_INFINITY),
-        Value::NegativeInfinity => output.push(TAG_NEGATIVE_INFINITY),
-        Value::Character(character) => {
-            output.push(TAG_CHARACTER);
-            write_varint(output, u64::from(u32::from(*character)));
-        }
-        Value::Integer(integer) => {
-            output.push(TAG_INTEGER);
-            write_signed(output, integer);
-        }
-        Value::Rational(rational) => {
-            output.push(TAG_RATIONAL);
-            write_signed(output, &rational.numerator);
-            write_unsigned(output, &rational.denominator);
-        }
-        Value::Decimal(decimal) => encode_decimal(output, decimal),
-        Value::String(string) => {
-            output.push(TAG_STRING);
-            write_text(output, string);
-        }
-        Value::Identifier(name) => {
-            output.push(TAG_IDENTIFIER);
-            write_text(output, name);
-        }
-        Value::List(elements) => encode_elements(output, TAG_LIST, elements.len(), elements.iter()),
-        Value::Vector(elements) => {
-            encode_elements(output, TAG_VECTOR, elements.len(), elements.iter())
-        }
-        Value::Set(elements) => encode_set(output, elements),
-        Value::Object(entries) => encode_object(output, entries),
-        Value::Quoted { kind, value } => {
-            output.push(quote_kind_tag(*kind));
-            encode_into(value, output);
+enum EncodeTask<'value> {
+    Encode(&'value Value),
+    Key(&'value str),
+    RecordSetElementStart,
+    SortSetElements { count: usize },
+}
+
+fn sort_set_elements(output: &mut Vec<u8>, element_starts: Vec<usize>) {
+    let Some(&first_start) = element_starts.first() else {
+        return;
+    };
+    let ends = element_starts.iter().skip(1).copied().chain([output.len()]);
+    let mut elements: Vec<Range<usize>> = element_starts
+        .iter()
+        .copied()
+        .zip(ends)
+        .map(|(start, end)| start..end)
+        .collect();
+    if elements.is_sorted_by(|left, right| output[left.clone()] <= output[right.clone()]) {
+        return;
+    }
+    elements.sort_by(|left, right| output[left.clone()].cmp(&output[right.clone()]));
+    let mut sorted = Vec::with_capacity(output.len() - first_start);
+    for element in elements {
+        sorted.extend_from_slice(&output[element]);
+    }
+    output.truncate(first_start);
+    output.extend_from_slice(&sorted);
+}
+
+fn encode_into(root: &Value, output: &mut Vec<u8>) {
+    let mut tasks = Vec::new();
+    let mut set_element_starts = Vec::new();
+    let mut root = Some(EncodeTask::Encode(root));
+    while let Some(task) = root.take().or_else(|| tasks.pop()) {
+        let value = match task {
+            EncodeTask::Encode(value) => value,
+            EncodeTask::Key(key) => {
+                write_text(output, key);
+                continue;
+            }
+            EncodeTask::RecordSetElementStart => {
+                set_element_starts.push(output.len());
+                continue;
+            }
+            EncodeTask::SortSetElements { count } => {
+                let starts = set_element_starts.split_off(set_element_starts.len() - count);
+                sort_set_elements(output, starts);
+                continue;
+            }
+        };
+        match value {
+            Value::Boolean(false) => output.push(TAG_FALSE),
+            Value::Boolean(true) => output.push(TAG_TRUE),
+            Value::NotANumber => output.push(TAG_NOT_A_NUMBER),
+            Value::PositiveInfinity => output.push(TAG_POSITIVE_INFINITY),
+            Value::NegativeInfinity => output.push(TAG_NEGATIVE_INFINITY),
+            Value::Character(character) => {
+                output.push(TAG_CHARACTER);
+                write_varint(output, u64::from(u32::from(*character)));
+            }
+            Value::Integer(integer) => {
+                output.push(TAG_INTEGER);
+                write_signed(output, integer);
+            }
+            Value::Rational(rational) => {
+                output.push(TAG_RATIONAL);
+                write_signed(output, &rational.numerator);
+                write_unsigned(output, &rational.denominator);
+            }
+            Value::Decimal(decimal) => encode_decimal(output, decimal),
+            Value::String(string) => {
+                output.push(TAG_STRING);
+                write_text(output, string);
+            }
+            Value::Identifier(name) => {
+                output.push(TAG_IDENTIFIER);
+                write_text(output, name);
+            }
+            Value::List(elements) | Value::Vector(elements) => {
+                output.push(if matches!(value, Value::List(_)) {
+                    TAG_LIST
+                } else {
+                    TAG_VECTOR
+                });
+                write_length(output, elements.len());
+                tasks.extend(elements.iter().rev().map(EncodeTask::Encode));
+            }
+            Value::Set(elements) => {
+                output.push(TAG_SET);
+                write_length(output, elements.len());
+                tasks.push(EncodeTask::SortSetElements {
+                    count: elements.len(),
+                });
+                for element in elements.iter().rev() {
+                    tasks.push(EncodeTask::Encode(element));
+                    tasks.push(EncodeTask::RecordSetElementStart);
+                }
+            }
+            Value::Object(entries) => {
+                output.push(TAG_OBJECT);
+                write_length(output, entries.len());
+                for (key, value) in entries.iter().rev() {
+                    tasks.push(EncodeTask::Encode(value));
+                    tasks.push(EncodeTask::Key(key));
+                }
+            }
+            Value::Quoted { kind, value } => {
+                output.push(quote_kind_tag(*kind));
+                tasks.push(EncodeTask::Encode(value));
+            }
         }
     }
 }
@@ -316,16 +358,66 @@ impl<Reader: Read> ByteSource for ReaderBytes<Reader> {
 struct Decoder<Source> {
     source: Source,
     offset: usize,
-    depth: usize,
+}
+
+enum DecodeFrame {
+    Sequence {
+        vector: bool,
+        elements: Vec<Value>,
+        remaining: usize,
+    },
+    Set {
+        elements: BTreeSet<Value>,
+        previous_encoding: Option<Vec<u8>>,
+        element_offset: usize,
+        remaining: usize,
+    },
+    Object {
+        entries: BTreeMap<String, Value>,
+        previous_key: Option<String>,
+        pending_key: Option<String>,
+        remaining: usize,
+    },
+    Quoted(QuoteKind),
+}
+
+enum Decoded {
+    Value(Value),
+    Frame(DecodeFrame),
+}
+
+impl DecodeFrame {
+    fn finish_if_empty(self) -> Result<Value, DecodeFrame> {
+        match &self {
+            DecodeFrame::Sequence { remaining: 0, .. }
+            | DecodeFrame::Set { remaining: 0, .. }
+            | DecodeFrame::Object { remaining: 0, .. } => Ok(self.finish()),
+            _ => Err(self),
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            DecodeFrame::Sequence {
+                vector: false,
+                elements,
+                ..
+            } => Value::List(elements),
+            DecodeFrame::Sequence {
+                vector: true,
+                elements,
+                ..
+            } => Value::Vector(elements),
+            DecodeFrame::Set { elements, .. } => Value::Set(elements),
+            DecodeFrame::Object { entries, .. } => Value::Object(entries),
+            DecodeFrame::Quoted(_) => unreachable!("quotes finish with their value"),
+        }
+    }
 }
 
 impl<Source: ByteSource> Decoder<Source> {
     fn new(source: Source) -> Self {
-        Self {
-            source,
-            offset: 0,
-            depth: 0,
-        }
+        Self { source, offset: 0 }
     }
 
     fn fail<T>(&self, offset: usize, kind: BinaryDecodeErrorKind) -> Result<T, BinaryDecodeError> {
@@ -454,49 +546,172 @@ impl<Source: ByteSource> Decoder<Source> {
     }
 
     fn value_with_tag(&mut self, tag: u8, tag_offset: usize) -> Result<Value, BinaryDecodeError> {
-        Ok(match tag {
-            TAG_FALSE => Value::Boolean(false),
-            TAG_TRUE => Value::Boolean(true),
-            TAG_NOT_A_NUMBER => Value::NotANumber,
-            TAG_POSITIVE_INFINITY => Value::PositiveInfinity,
-            TAG_NEGATIVE_INFINITY => Value::NegativeInfinity,
-            TAG_CHARACTER => self.character()?,
-            TAG_INTEGER => Value::Integer(self.signed()?),
-            TAG_RATIONAL => self.rational(tag_offset)?,
-            TAG_DECIMAL => self.decimal(tag_offset)?,
-            TAG_STRING => Value::String(self.text()?),
-            TAG_IDENTIFIER => Value::Identifier(self.text()?),
-            TAG_LIST => Value::List(self.nested(tag_offset, Self::elements)?),
-            TAG_VECTOR => Value::Vector(self.nested(tag_offset, Self::elements)?),
-            TAG_SET => self.nested(tag_offset, Self::set)?,
-            TAG_OBJECT => self.nested(tag_offset, Self::object)?,
-            quoted_tag
-                if (TAG_FIRST_QUOTED..TAG_FIRST_QUOTED + QUOTE_KINDS_IN_TAG_ORDER.len() as u8)
-                    .contains(&quoted_tag) =>
-            {
-                let kind = QUOTE_KINDS_IN_TAG_ORDER[usize::from(quoted_tag - TAG_FIRST_QUOTED)];
-                let value = self.nested(tag_offset, Self::value)?;
-                Value::Quoted {
-                    kind,
-                    value: Box::new(value),
+        let mut frames: Vec<DecodeFrame> = Vec::new();
+        let mut next_tag = Some((tag, tag_offset));
+        loop {
+            let (tag, tag_offset) = match next_tag.take() {
+                Some(tag_and_offset) => tag_and_offset,
+                None => {
+                    self.prepare_next_child(frames.last_mut().expect("a frame awaits a child"))?;
+                    let tag_offset = self.offset;
+                    (self.byte()?, tag_offset)
                 }
+            };
+            let mut completed = match self.scalar_or_frame(tag, tag_offset, frames.len())? {
+                Decoded::Value(value) => value,
+                Decoded::Frame(frame) => match frame.finish_if_empty() {
+                    Ok(value) => value,
+                    Err(frame) => {
+                        frames.push(frame);
+                        continue;
+                    }
+                },
+            };
+            loop {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(completed);
+                };
+                if let DecodeFrame::Quoted(kind) = *frame {
+                    frames.pop();
+                    completed = Value::Quoted {
+                        kind,
+                        value: Box::new(completed),
+                    };
+                    continue;
+                }
+                if self.give(frame, completed)? {
+                    let frame = frames.pop().expect("the frame is open");
+                    completed = frame.finish();
+                    continue;
+                }
+                break;
             }
-            unknown => return self.fail(tag_offset, BinaryDecodeErrorKind::UnknownTag(unknown)),
-        })
+        }
     }
 
-    fn nested<T>(
+    fn prepare_next_child(&mut self, frame: &mut DecodeFrame) -> Result<(), BinaryDecodeError> {
+        match frame {
+            DecodeFrame::Set { element_offset, .. } => *element_offset = self.offset,
+            DecodeFrame::Object {
+                previous_key,
+                pending_key,
+                ..
+            } => {
+                let key_offset = self.offset;
+                let key = self.text()?;
+                if previous_key
+                    .as_ref()
+                    .is_some_and(|previous| *previous >= key)
+                {
+                    return self.fail(
+                        key_offset,
+                        BinaryDecodeErrorKind::UnsortedOrDuplicateObjectKeys,
+                    );
+                }
+                *previous_key = Some(key.clone());
+                *pending_key = Some(key);
+            }
+            DecodeFrame::Sequence { .. } | DecodeFrame::Quoted(_) => {}
+        }
+        Ok(())
+    }
+
+    fn give(&self, frame: &mut DecodeFrame, child: Value) -> Result<bool, BinaryDecodeError> {
+        let remaining = match frame {
+            DecodeFrame::Sequence {
+                elements,
+                remaining,
+                ..
+            } => {
+                elements.push(child);
+                remaining
+            }
+            DecodeFrame::Set {
+                elements,
+                previous_encoding,
+                element_offset,
+                remaining,
+            } => {
+                let encoding = encode_value(&child);
+                if previous_encoding
+                    .as_ref()
+                    .is_some_and(|previous| *previous >= encoding)
+                {
+                    return self.fail(
+                        *element_offset,
+                        BinaryDecodeErrorKind::UnsortedOrDuplicateSetElements,
+                    );
+                }
+                *previous_encoding = Some(encoding);
+                elements.insert(child);
+                remaining
+            }
+            DecodeFrame::Object {
+                entries,
+                pending_key,
+                remaining,
+                ..
+            } => {
+                entries.insert(pending_key.take().expect("a key precedes its value"), child);
+                remaining
+            }
+            DecodeFrame::Quoted(_) => {
+                unreachable!("quotes complete as soon as they receive a value")
+            }
+        };
+        *remaining -= 1;
+        Ok(*remaining == 0)
+    }
+
+    fn scalar_or_frame(
         &mut self,
+        tag: u8,
         tag_offset: usize,
-        decode: impl FnOnce(&mut Self) -> Result<T, BinaryDecodeError>,
-    ) -> Result<T, BinaryDecodeError> {
-        if self.depth == MAXIMUM_NESTING_DEPTH {
+        enclosing_frames: usize,
+    ) -> Result<Decoded, BinaryDecodeError> {
+        let opens_frame = matches!(tag, TAG_LIST | TAG_VECTOR | TAG_SET | TAG_OBJECT)
+            || (TAG_FIRST_QUOTED..TAG_FIRST_QUOTED + QUOTE_KINDS_IN_TAG_ORDER.len() as u8)
+                .contains(&tag);
+        if opens_frame && enclosing_frames == MAXIMUM_NESTING_DEPTH {
             return self.fail(tag_offset, BinaryDecodeErrorKind::NestingTooDeep);
         }
-        self.depth += 1;
-        let result = decode(self);
-        self.depth -= 1;
-        result
+        Ok(match tag {
+            TAG_FALSE => Decoded::Value(Value::Boolean(false)),
+            TAG_TRUE => Decoded::Value(Value::Boolean(true)),
+            TAG_NOT_A_NUMBER => Decoded::Value(Value::NotANumber),
+            TAG_POSITIVE_INFINITY => Decoded::Value(Value::PositiveInfinity),
+            TAG_NEGATIVE_INFINITY => Decoded::Value(Value::NegativeInfinity),
+            TAG_CHARACTER => Decoded::Value(self.character()?),
+            TAG_INTEGER => Decoded::Value(Value::Integer(self.signed()?)),
+            TAG_RATIONAL => Decoded::Value(self.rational(tag_offset)?),
+            TAG_DECIMAL => Decoded::Value(self.decimal(tag_offset)?),
+            TAG_STRING => Decoded::Value(Value::String(self.text()?)),
+            TAG_IDENTIFIER => Decoded::Value(Value::Identifier(self.text()?)),
+            TAG_LIST | TAG_VECTOR => {
+                let count = self.element_count()?;
+                Decoded::Frame(DecodeFrame::Sequence {
+                    vector: tag == TAG_VECTOR,
+                    elements: Vec::with_capacity(count.min(1024)),
+                    remaining: count,
+                })
+            }
+            TAG_SET => Decoded::Frame(DecodeFrame::Set {
+                elements: BTreeSet::new(),
+                previous_encoding: None,
+                element_offset: self.offset,
+                remaining: self.element_count()?,
+            }),
+            TAG_OBJECT => Decoded::Frame(DecodeFrame::Object {
+                entries: BTreeMap::new(),
+                previous_key: None,
+                pending_key: None,
+                remaining: self.element_count()?,
+            }),
+            quoted_tag if opens_frame => Decoded::Frame(DecodeFrame::Quoted(
+                QUOTE_KINDS_IN_TAG_ORDER[usize::from(quoted_tag - TAG_FIRST_QUOTED)],
+            )),
+            unknown => return self.fail(tag_offset, BinaryDecodeErrorKind::UnknownTag(unknown)),
+        })
     }
 
     fn character(&mut self) -> Result<Value, BinaryDecodeError> {
@@ -548,55 +763,6 @@ impl<Source: ByteSource> Decoder<Source> {
             return self.fail(start, BinaryDecodeErrorKind::UnexpectedEndOfInput);
         }
         Ok(count)
-    }
-
-    fn elements(&mut self) -> Result<Vec<Value>, BinaryDecodeError> {
-        let count = self.element_count()?;
-        let mut elements = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            elements.push(self.value()?);
-        }
-        Ok(elements)
-    }
-
-    fn set(&mut self) -> Result<Value, BinaryDecodeError> {
-        let count = self.element_count()?;
-        let mut elements = BTreeSet::new();
-        let mut previous_encoding: Option<Vec<u8>> = None;
-        for _ in 0..count {
-            let element_offset = self.offset;
-            let element = self.value()?;
-            let encoding = encode_value(&element);
-            if previous_encoding.is_some_and(|previous| previous >= encoding) {
-                return self.fail(
-                    element_offset,
-                    BinaryDecodeErrorKind::UnsortedOrDuplicateSetElements,
-                );
-            }
-            previous_encoding = Some(encoding);
-            elements.insert(element);
-        }
-        Ok(Value::Set(elements))
-    }
-
-    fn object(&mut self) -> Result<Value, BinaryDecodeError> {
-        let count = self.element_count()?;
-        let mut entries = BTreeMap::new();
-        let mut previous_key: Option<String> = None;
-        for _ in 0..count {
-            let key_offset = self.offset;
-            let key = self.text()?;
-            if previous_key.is_some_and(|previous| previous >= key) {
-                return self.fail(
-                    key_offset,
-                    BinaryDecodeErrorKind::UnsortedOrDuplicateObjectKeys,
-                );
-            }
-            previous_key = Some(key.clone());
-            let value = self.value()?;
-            entries.insert(key, value);
-        }
-        Ok(Value::Object(entries))
     }
 }
 
