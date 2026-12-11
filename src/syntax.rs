@@ -243,6 +243,9 @@ pub(crate) fn write_character(formatter: &mut Formatter<'_>, character: char) ->
         '\t' => write!(formatter, "#\\tab"),
         '\r' => write!(formatter, "#\\return"),
         '\n' => write!(formatter, "#\\newline"),
+        character if character.is_control() => {
+            write!(formatter, "#\\u{{{:X}}}", u32::from(character))
+        }
         character => write!(formatter, "#\\{character}"),
     }
 }
@@ -257,6 +260,9 @@ pub(crate) fn write_string(formatter: &mut Formatter<'_>, string: &str) -> Forma
             '\t' => write!(formatter, "\\t")?,
             '\r' => write!(formatter, "\\r")?,
             '\0' => write!(formatter, "\\0")?,
+            character if character.is_control() => {
+                write!(formatter, "\\u{{{:X}}}", u32::from(character))?
+            }
             character => write!(formatter, "{character}")?,
         }
     }

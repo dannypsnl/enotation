@@ -146,6 +146,32 @@ fn parse_character() {
 }
 
 #[test]
+fn parse_unicode_escapes() {
+    assert_snapshot!(notation(r"#\u{1F600}"), @"#\\😀");
+    assert_snapshot!(notation(r"#\u{41}"), @"#\\A");
+    assert_snapshot!(notation(r"#\u"), @"#\\u");
+    assert_snapshot!(notation(r"#\u{7}"), @"#\\u{7}");
+    assert_snapshot!(notation(r#""a\u{3bb}b\u{1F600}""#), @r#""aλb😀""#);
+    assert_snapshot!(notation(r#""bell\u{7}""#), @r#""bell\u{7}""#);
+    assert_eq!(value(r#""\u{7f}""#), value("\"\u{7F}\""));
+    assert!(matches!(
+        unspanned(r"#\u{10FFFF}"),
+        ENotation::Character('\u{10FFFF}')
+    ));
+}
+
+#[test]
+fn invalid_unicode_escapes() {
+    let error = |source: &str| parse_notation(source).unwrap_err().to_string();
+    assert_snapshot!(error(r"#\u{D800}"), @"1:3: U+D800 is not a Unicode scalar value");
+    assert_snapshot!(error(r"#\u{110000}"), @"1:3: U+110000 is not a Unicode scalar value");
+    assert_snapshot!(error(r"#\u{}"), @"1:3: a Unicode escape is `u{` with 1 to 6 hex digits and `}`");
+    assert_snapshot!(error(r"#\u{1234567}"), @"1:3: a Unicode escape is `u{` with 1 to 6 hex digits and `}`");
+    assert_snapshot!(error(r#""\u41""#), @"1:3: expected `{` after `u` in a Unicode escape");
+    assert_snapshot!(error(r#""\u{41""#), @"1:3: a Unicode escape is `u{` with 1 to 6 hex digits and `}`");
+}
+
+#[test]
 fn parse_identifier() {
     assert_snapshot!(notation("abc"), @"abc");
     assert_snapshot!(notation("obscure-name-!$%^&*-_=+<.>/?"), @"obscure-name-!$%^&*-_=+<.>/?");

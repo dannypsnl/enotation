@@ -431,6 +431,9 @@ pub(crate) fn character<Source: CharacterSource>(input: &mut Input<Source>) -> P
     let Some(first) = input.advance() else {
         return input.error("expected a character after `#\\`");
     };
+    if first == 'u' && input.peek() == Some('{') {
+        return unicode_scalar(input, start).map(Scalar::Character);
+    }
     if !(first.is_alphabetic() && input.peek().is_some_and(char::is_alphabetic)) {
         return Ok(Scalar::Character(first));
     }
@@ -443,6 +446,27 @@ pub(crate) fn character<Source: CharacterSource>(input: &mut Input<Source>) -> P
         name => return input.error_at(start, format!("unknown character name `{name}`")),
     };
     Ok(Scalar::Character(value))
+}
+
+fn unicode_scalar<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    escape: Position,
+) -> ParseResult<char> {
+    if input.advance() != Some('{') {
+        return input.error_at(escape, "expected `{` after `u` in a Unicode escape");
+    }
+    let digits = input.advance_while(|character| character.is_ascii_hexdigit());
+    if input.advance() != Some('}') || digits.is_empty() || digits.len() > 6 {
+        return input.error_at(
+            escape,
+            "a Unicode escape is `u{` with 1 to 6 hex digits and `}`",
+        );
+    }
+    let scalar = u32::from_str_radix(&digits, 16).expect("1 to 6 hex digits fit in u32");
+    match char::from_u32(scalar) {
+        Some(character) => Ok(character),
+        None => input.error_at(escape, format!("U+{digits} is not a Unicode scalar value")),
+    }
 }
 
 pub(crate) fn string<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Scalar> {
@@ -460,6 +484,7 @@ pub(crate) fn string<Source: CharacterSource>(input: &mut Input<Source>) -> Pars
                     Some('t') => '\t',
                     Some('r') => '\r',
                     Some('0') => '\0',
+                    Some('u') => unicode_scalar(input, escape)?,
                     Some(unknown) => {
                         return input.error_at(escape, format!("unknown escape `\\{unknown}`"));
                     }

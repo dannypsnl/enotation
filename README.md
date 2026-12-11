@@ -12,12 +12,12 @@ This project provides an extended s-notation (or s-expression), so called "esn".
 | Kind | Examples |
 | --- | --- |
 | boolean | `#t` `#f` |
-| character | `#\a` `#\λ` `#\space` `#\newline` `#\tab` `#\return` |
+| character | `#\a` `#\λ` `#\space` `#\newline` `#\tab` `#\return` `#\u{1F600}` |
 | integer | `42` `-7` `1_000_000`, any size |
 | rational | `1/3` `-22/7` |
 | decimal | `3.14` `-.5` `1.50`, exact to the last digit |
 | special float | `+inf.0` `-inf.0` `+nan.0` |
-| string | `"tab\there"`, escapes `\" \\ \n \t \r \0` |
+| string | `"tab\there"`, escapes `\" \\ \n \t \r \0 \u{1F600}` |
 | identifier | `define` `->` `set!` `#%app` `5a` `\|with spaces\|` |
 
 A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise.
@@ -36,6 +36,10 @@ Object keys are identifiers; a trailing comma is allowed.
 ### Quoting
 
 For data `'x` `` `x `` `,x` `,@x`, and for syntax `#'x` `` #`x `` `#,x` `#,@x`.
+
+### Tags
+
+`#^prefix/name notation` tags a notation, as in `#^time/instant "2026-01-01T00:00:00Z"`. Names without a prefix are reserved.
 
 ### Comments
 
@@ -62,6 +66,7 @@ The encoding is of values, not of how they were written: equal values encode to 
 | `09` `0A` | string, identifier | length, UTF-8 |
 | `0B` `0C` `0D` | list, vector, set | count, elements |
 | `0E` | object | count, then key (length, UTF-8) and value per entry |
+| `0F` | tagged | tag name (length, UTF-8), the tagged value |
 | `10`–`17` | `'` `` ` `` `,` `,@` `#'` `` #` `` `#,` `#,@` | the quoted value |
 
 ## Examples
