@@ -204,7 +204,7 @@ impl<'node, Node> Pieces<'node, Node> {
         self.stack.push(Piece::Closer('}'));
         for (index, (key, value)) in entries.enumerate().rev() {
             self.stack.push(Piece::Node(value));
-            self.stack.push(Piece::Text(" : "));
+            self.stack.push(Piece::Text(": "));
             self.stack.push(Piece::Key(key));
             if index > 0 {
                 self.stack.push(Piece::Text(", "));
@@ -328,7 +328,7 @@ impl<T: Display> Display for Spanned<T> {
 impl Display for ObjectEntry {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         write_identifier(formatter, &self.key.value)?;
-        write!(formatter, " : {}", self.value)
+        write!(formatter, ": {}", self.value)
     }
 }
 

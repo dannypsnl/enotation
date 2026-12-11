@@ -30,9 +30,9 @@ A run of non-delimiter characters is a number when its whole text has a number's
 | list | `(a b)` `[a b]` |
 | vector | `#(a b)` `#[a b]` |
 | set | `#{a b}` |
-| object (or table) | `{name : "esn", version : 4,}` |
+| object (or table) | `{name: "esn", version: 4,}` |
 
-Object keys are identifiers; a trailing comma is allowed.
+Object keys are identifiers; a trailing comma is allowed. The `:` after a key may touch it, as in `name:`, or stand apart, as in `name :`; a key that itself ends in `:` is written `|a:|`.
 
 ### Quoting
 
@@ -80,7 +80,7 @@ The encoding is of values, not of how they were written: equal values encode to 
 (define friends #{alice bob |chen wei|})
 
 (define order
-  {latte : #(2 4.50), scone : #(1 3.25)})
+  {latte: #(2 4.50), scone: #(1 3.25)})
 
 (define (share total) (* total 1/3))
 
@@ -107,7 +107,7 @@ assert_eq!(lunch.len(), 4);
 ```rust
 use enotation::{decode_value, encode_value, parse_notation};
 
-let bill_alice_sent = parse_notation(r#"{to : bob, amount : 10.50, memo : "lunch"}"#)?.to_value()?;
+let bill_alice_sent = parse_notation(r#"{to: bob, amount: 10.50, memo: "lunch"}"#)?.to_value()?;
 let bill_bob_received = parse_notation(r#"{memo : "lunch", amount : 10.5, to : |bob|}"#)?.to_value()?;
 assert_eq!(bill_alice_sent, bill_bob_received);
 
@@ -115,7 +115,7 @@ let signed_bytes = encode_value(&bill_alice_sent);
 assert_eq!(signed_bytes, encode_value(&bill_bob_received));
 
 let archived = decode_value(&signed_bytes)?;
-assert_eq!(archived.to_string(), r#"{amount : 10.5, memo : "lunch", to : bob}"#);
+assert_eq!(archived.to_string(), r#"{amount: 10.5, memo: "lunch", to: bob}"#);
 ```
 
 ```rust

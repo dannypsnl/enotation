@@ -272,11 +272,18 @@ fn parse_set() {
 #[test]
 fn parse_object() {
     assert_snapshot!(notation("{}"), @"{}");
-    assert_snapshot!(notation("{a : 1}"), @"{a : 1}");
-    assert_snapshot!(notation("{a : 1, b : 2, c : 3}"), @"{a : 1, b : 2, c : 3}");
-    assert_snapshot!(notation("{a : 1, b : 2,}"), @"{a : 1, b : 2}");
-    assert_snapshot!(notation("{a : 1, b : {c : 2, d : 3}}"), @"{a : 1, b : {c : 2, d : 3}}");
-    assert_snapshot!(notation("{|x y| : 1}"), @"{|x y| : 1}");
+    assert_snapshot!(notation("{a : 1}"), @"{a: 1}");
+    assert_snapshot!(notation("{a : 1, b : 2, c : 3}"), @"{a: 1, b: 2, c: 3}");
+    assert_snapshot!(notation("{a : 1, b : 2,}"), @"{a: 1, b: 2}");
+    assert_snapshot!(notation("{a : 1, b : {c : 2, d : 3}}"), @"{a: 1, b: {c: 2, d: 3}}");
+    assert_snapshot!(notation("{|x y| : 1}"), @"{|x y|: 1}");
+    assert_snapshot!(notation("{a: 1, b:{c: 2}}"), @"{a: 1, b: {c: 2}}");
+    assert_snapshot!(notation("{a:: 1}"), @"{a:: 1}");
+    assert_snapshot!(notation("{|a:| : 1}"), @"{a:: 1}");
+    assert!(
+        matches!(unspanned("{a:: 1}"), ENotation::Object { entries } if entries[0].key.value == "a:")
+    );
+    assert!(parse_notation("{: 1}").is_err());
     assert!(parse_notation("{1 : 2}").is_err());
 }
 
@@ -306,6 +313,14 @@ fn object_errors_name_the_object_position() {
     assert_eq!(
         message("{a :"),
         "1:5: expected a value for object key `a`, found end of input"
+    );
+    assert_eq!(
+        message("{a: }"),
+        "1:5: expected a value for object key `a`, found `}`"
+    );
+    assert_eq!(
+        message("{a:1}"),
+        "1:5: expected `:` after object key `a:1`, found `}`"
     );
 }
 
@@ -372,7 +387,7 @@ fn parse_keyword() {
 
 #[test]
 fn parse_tagged() {
-    assert_snapshot!(notation("#^myapp/point {x : 1, y : 2}"), @"#^myapp/point {x : 1, y : 2}");
+    assert_snapshot!(notation("#^myapp/point {x : 1, y : 2}"), @"#^myapp/point {x: 1, y: 2}");
     assert_snapshot!(notation("#^a/b\"s\""), @r#"#^a/b "s""#);
     assert_snapshot!(notation("#^a/b ; note\n #^c/d 1"), @"#^a/b #^c/d 1");
     assert_snapshot!(notation("'#^a/b x"), @"'#^a/b x");
@@ -445,7 +460,7 @@ fn parse_comment() {
     assert_snapshot!(all("(#; #; a b c)"), @"(c)");
     assert_snapshot!(all("#; #; a b c"), @"c");
     assert_snapshot!(all("'#;x y"), @"'y");
-    assert_snapshot!(all("{a #;b : #;1 2 #;3, #;c d : 4}"), @"{a : 2, d : 4}");
+    assert_snapshot!(all("{a #;b : #;1 2 #;3, #;c d : 4}"), @"{a: 2, d: 4}");
     assert_snapshot!(all("#;(a #;b) [#;[c] d]"), @"[d]");
     assert_eq!(
         parse_notations("{a : #;1}").unwrap_err().to_string(),
@@ -460,7 +475,7 @@ fn parse_nesting_deeper_than_the_call_stack_allows_recursion() {
     for (open, close) in [
         ("(", ")"),
         ("#[", "]"),
-        ("{a : ", "}"),
+        ("{a: ", "}"),
         ("'", ""),
         ("#{", "}"),
     ] {
@@ -487,7 +502,7 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
     for (open, close) in [
         ("(", ")"),
         ("#(", ")"),
-        ("{a : ", "}"),
+        ("{a: ", "}"),
         ("'", ""),
         ("#{", "}"),
         ("#^a/b ", ""),
@@ -505,7 +520,7 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
 fn encode_nesting_overhead(open: &str) -> usize {
     match open {
         "'" => 1,
-        "{a : " => 4,
+        "{a: " => 4,
         "#^a/b " => 5,
         _ => 2,
     }
@@ -1046,7 +1061,7 @@ mod binary_encoding {
     fn decodes_back_to_canonical_text() {
         assert_snapshot!(
             round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #^p/q [1.50] #:k 123456789012345678901234567890)"#),
-            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) #:k 123456789012345678901234567890)"#
+            @r#"(a (b) #(1 2) #{1 2 3} {a: 2, b: 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) #:k 123456789012345678901234567890)"#
         );
     }
 

@@ -379,7 +379,19 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                         self.close_after_peeked_closer(run, algebra);
                         return Ok(());
                     }
-                    *progress = ObjectProgress::AfterKey(spanned(object_key)(&mut self.input)?);
+                    let Spanned {
+                        mut span,
+                        value: (key, separated),
+                    } = spanned(object_key)(&mut self.input)?;
+                    if separated {
+                        span.end -= ':'.len_utf8();
+                    }
+                    let key = Spanned { span, value: key };
+                    *progress = if separated {
+                        ObjectProgress::AfterColon(key)
+                    } else {
+                        ObjectProgress::AfterKey(key)
+                    };
                     Ok(())
                 }
                 ObjectProgress::AfterKey(key) => {

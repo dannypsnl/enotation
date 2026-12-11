@@ -550,12 +550,15 @@ pub(crate) fn describe(found: Option<char>) -> String {
 
 pub(crate) fn object_key<Source: CharacterSource>(
     input: &mut Input<Source>,
-) -> ParseResult<String> {
+) -> ParseResult<(String, bool)> {
     let start = input.position();
     match input.peek() {
-        Some('|') => quoted_identifier(input),
+        Some('|') => Ok((quoted_identifier(input)?, false)),
         Some(first) if is_atom_character(first) => match atom(input)? {
-            Scalar::Identifier(name) => Ok(name),
+            Scalar::Identifier(name) => match name.strip_suffix(':') {
+                Some(key) if !key.is_empty() => Ok((key.to_string(), true)),
+                _ => Ok((name, false)),
+            },
             number => input.error_at(
                 start,
                 format!(
