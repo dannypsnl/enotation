@@ -42,6 +42,10 @@ pub enum ENotation {
         kind: QuoteKind,
         notation: BoxedNotation,
     },
+    Tagged {
+        tag: Spanned<String>,
+        notation: BoxedNotation,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +375,10 @@ impl Display for ENotation {
                 ENotation::Quoted { kind, notation } => {
                     pieces.node(&notation.value);
                     write!(formatter, "{}", kind.prefix())
+                }
+                ENotation::Tagged { tag, notation } => {
+                    pieces.node(&notation.value);
+                    write!(formatter, "#^{} ", tag.value)
                 }
             },
         )

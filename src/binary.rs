@@ -5,8 +5,9 @@ use std::ops::Range;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+use crate::parser::is_tag_name;
 use crate::syntax::QuoteKind;
-use crate::value::{Decimal, Rational, Value, greatest_common_divisor};
+use crate::value::{Decimal, Prefix, Rational, Value, greatest_common_divisor};
 
 const TAG_FALSE: u8 = 0x00;
 const TAG_TRUE: u8 = 0x01;
@@ -23,6 +24,7 @@ const TAG_LIST: u8 = 0x0B;
 const TAG_VECTOR: u8 = 0x0C;
 const TAG_SET: u8 = 0x0D;
 const TAG_OBJECT: u8 = 0x0E;
+const TAG_TAGGED: u8 = 0x0F;
 const TAG_FIRST_QUOTED: u8 = 0x10;
 
 const QUOTE_KINDS_IN_TAG_ORDER: [QuoteKind; 8] = [
@@ -59,6 +61,7 @@ pub enum BinaryDecodeErrorKind {
     UnsortedOrDuplicateObjectKeys,
     TrailingBytes,
     NestingTooDeep,
+    InvalidTagName,
     InputOutput(io::Error),
 }
 
@@ -90,6 +93,9 @@ impl Display for BinaryDecodeError {
                 write!(formatter, "character is not a Unicode scalar value")
             }
             BinaryDecodeErrorKind::InvalidUtf8 => write!(formatter, "text is not valid UTF-8"),
+            BinaryDecodeErrorKind::InvalidTagName => {
+                write!(formatter, "tag name is not of the form prefix/name")
+            }
             BinaryDecodeErrorKind::UnsortedOrDuplicateSetElements => {
                 write!(formatter, "set elements are not strictly ascending")
             }
@@ -290,6 +296,11 @@ fn encode_into(root: &Value, output: &mut Vec<u8>) {
                 output.push(quote_kind_tag(*kind));
                 tasks.push(EncodeTask::Encode(value));
             }
+            Value::Tagged { tag, value } => {
+                output.push(TAG_TAGGED);
+                write_text(output, tag);
+                tasks.push(EncodeTask::Encode(value));
+            }
         }
     }
 }
@@ -378,7 +389,7 @@ enum DecodeFrame {
         pending_key: Option<String>,
         remaining: usize,
     },
-    Quoted(QuoteKind),
+    Prefixed(Prefix),
 }
 
 enum Decoded {
@@ -410,7 +421,7 @@ impl DecodeFrame {
             } => Value::Vector(elements.into()),
             DecodeFrame::Set { elements, .. } => Value::Set(elements.into()),
             DecodeFrame::Object { entries, .. } => Value::Object(entries.into()),
-            DecodeFrame::Quoted(_) => unreachable!("quotes finish with their value"),
+            DecodeFrame::Prefixed(_) => unreachable!("prefixes finish with their value"),
         }
     }
 }
@@ -571,12 +582,11 @@ impl<Source: ByteSource> Decoder<Source> {
                 let Some(frame) = frames.last_mut() else {
                     return Ok(completed);
                 };
-                if let DecodeFrame::Quoted(kind) = *frame {
-                    frames.pop();
-                    completed = Value::Quoted {
-                        kind,
-                        value: completed.into(),
+                if let DecodeFrame::Prefixed(_) = frame {
+                    let Some(DecodeFrame::Prefixed(prefix)) = frames.pop() else {
+                        unreachable!("the prefix frame is open");
                     };
+                    completed = prefix.wrap(completed);
                     continue;
                 }
                 if self.give(frame, completed)? {
@@ -611,7 +621,7 @@ impl<Source: ByteSource> Decoder<Source> {
                 *previous_key = Some(key.clone());
                 *pending_key = Some(key);
             }
-            DecodeFrame::Sequence { .. } | DecodeFrame::Quoted(_) => {}
+            DecodeFrame::Sequence { .. } | DecodeFrame::Prefixed(_) => {}
         }
         Ok(())
     }
@@ -655,8 +665,8 @@ impl<Source: ByteSource> Decoder<Source> {
                 entries.insert(pending_key.take().expect("a key precedes its value"), child);
                 remaining
             }
-            DecodeFrame::Quoted(_) => {
-                unreachable!("quotes complete as soon as they receive a value")
+            DecodeFrame::Prefixed(_) => {
+                unreachable!("prefixes complete as soon as they receive a value")
             }
         };
         *remaining -= 1;
@@ -669,9 +679,12 @@ impl<Source: ByteSource> Decoder<Source> {
         tag_offset: usize,
         enclosing_frames: usize,
     ) -> Result<Decoded, BinaryDecodeError> {
-        let opens_frame = matches!(tag, TAG_LIST | TAG_VECTOR | TAG_SET | TAG_OBJECT)
-            || (TAG_FIRST_QUOTED..TAG_FIRST_QUOTED + QUOTE_KINDS_IN_TAG_ORDER.len() as u8)
-                .contains(&tag);
+        let opens_frame = matches!(
+            tag,
+            TAG_LIST | TAG_VECTOR | TAG_SET | TAG_OBJECT | TAG_TAGGED
+        ) || (TAG_FIRST_QUOTED
+            ..TAG_FIRST_QUOTED + QUOTE_KINDS_IN_TAG_ORDER.len() as u8)
+            .contains(&tag);
         if opens_frame && enclosing_frames == MAXIMUM_NESTING_DEPTH {
             return self.fail(tag_offset, BinaryDecodeErrorKind::NestingTooDeep);
         }
@@ -707,9 +720,17 @@ impl<Source: ByteSource> Decoder<Source> {
                 pending_key: None,
                 remaining: self.element_count()?,
             }),
-            quoted_tag if opens_frame => Decoded::Frame(DecodeFrame::Quoted(
+            TAG_TAGGED => {
+                let name_offset = self.offset;
+                let name = self.text()?;
+                if !is_tag_name(&name) {
+                    return self.fail(name_offset, BinaryDecodeErrorKind::InvalidTagName);
+                }
+                Decoded::Frame(DecodeFrame::Prefixed(Prefix::Tag(name)))
+            }
+            quoted_tag if opens_frame => Decoded::Frame(DecodeFrame::Prefixed(Prefix::Quote(
                 QUOTE_KINDS_IN_TAG_ORDER[usize::from(quoted_tag - TAG_FIRST_QUOTED)],
-            )),
+            ))),
             unknown => return self.fail(tag_offset, BinaryDecodeErrorKind::UnknownTag(unknown)),
         })
     }

@@ -187,6 +187,11 @@ enum PartialNode {
         start: usize,
         notation: Option<Spanned<ENotation>>,
     },
+    Tagged {
+        tag: Spanned<String>,
+        start: usize,
+        notation: Option<Spanned<ENotation>>,
+    },
 }
 
 impl PartialNode {
@@ -199,6 +204,11 @@ impl PartialNode {
             },
             Container::Quoted(kind) => PartialNode::Quoted {
                 kind,
+                start,
+                notation: None,
+            },
+            Container::Tagged(tag) => PartialNode::Tagged {
+                tag,
                 start,
                 notation: None,
             },
@@ -217,7 +227,8 @@ impl PartialNode {
                 key: key.take().expect("an object value follows its key"),
                 value: notation,
             }),
-            PartialNode::Quoted { notation: slot, .. } => *slot = Some(notation),
+            PartialNode::Quoted { notation: slot, .. }
+            | PartialNode::Tagged { notation: slot, .. } => *slot = Some(notation),
         }
     }
 
@@ -241,8 +252,8 @@ impl PartialNode {
                     Container::Set => ENotation::Set {
                         elements: elements.into(),
                     },
-                    Container::Object | Container::Quoted(_) => {
-                        unreachable!("objects and quotes are not sequences")
+                    Container::Object | Container::Quoted(_) | Container::Tagged(_) => {
+                        unreachable!("objects, quotes and tags are not sequences")
                     }
                 },
             ),
@@ -261,6 +272,17 @@ impl PartialNode {
                 ENotation::Quoted {
                     kind,
                     notation: notation.expect("a quote closes after its notation").into(),
+                },
+            ),
+            PartialNode::Tagged {
+                tag,
+                start,
+                notation,
+            } => (
+                start,
+                ENotation::Tagged {
+                    tag,
+                    notation: notation.expect("a tag closes after its notation").into(),
                 },
             ),
         };
@@ -456,6 +478,28 @@ pub(crate) fn quoted_identifier<Source: CharacterSource>(
     expect_text("|")(input)?;
     let name = input.advance_while(|character| character != '|');
     expect_text("|")(input)?;
+    Ok(name)
+}
+
+pub(crate) fn is_tag_name(name: &str) -> bool {
+    is_plain_identifier(name)
+        && name
+            .split_once('/')
+            .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty())
+}
+
+pub(crate) fn tag_name<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
+    let start = input.position();
+    let name = input.advance_while(is_atom_character);
+    if name.is_empty() {
+        return input.error_at(start, "expected a tag name after `#^`");
+    }
+    if !is_tag_name(&name) {
+        return input.error_at(
+            start,
+            format!("tag `{name}` is not of the form `prefix/name`"),
+        );
+    }
     Ok(name)
 }
 

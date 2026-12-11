@@ -27,6 +27,27 @@ pub enum Value {
     Set(ValueSet),
     Object(ValueMap),
     Quoted { kind: QuoteKind, value: BoxedValue },
+    Tagged { tag: String, value: BoxedValue },
+}
+
+pub(crate) enum Prefix {
+    Quote(QuoteKind),
+    Tag(String),
+}
+
+impl Prefix {
+    pub(crate) fn wrap(self, value: Value) -> Value {
+        match self {
+            Prefix::Quote(kind) => Value::Quoted {
+                kind,
+                value: value.into(),
+            },
+            Prefix::Tag(tag) => Value::Tagged {
+                tag,
+                value: value.into(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,8 +213,8 @@ enum ValueFrame<'notation> {
         object: BTreeMap<String, Value>,
         pending_key: Option<String>,
     },
-    Quoted {
-        kind: QuoteKind,
+    Prefixed {
+        prefix: Prefix,
         notation: Option<&'notation Spanned<ENotation>>,
         value: Option<Value>,
     },
@@ -230,7 +251,7 @@ impl<'notation> ValueFrame<'notation> {
             } => {
                 object.insert(pending_key.take().expect("a key precedes its value"), child);
             }
-            ValueFrame::Quoted { value, .. } => *value = Some(child),
+            ValueFrame::Prefixed { value, .. } => *value = Some(child),
         }
     }
 
@@ -256,7 +277,7 @@ impl<'notation> ValueFrame<'notation> {
                 *pending_key = Some(entry.key.value.clone());
                 Ok(Some(&entry.value))
             }
-            ValueFrame::Quoted { notation, .. } => Ok(notation.take()),
+            ValueFrame::Prefixed { notation, .. } => Ok(notation.take()),
         }
     }
 
@@ -278,12 +299,9 @@ impl<'notation> ValueFrame<'notation> {
                 ..
             } => Value::Set(values.into_iter().collect()),
             ValueFrame::Object { object, .. } => Value::Object(object.into()),
-            ValueFrame::Quoted { kind, value, .. } => Value::Quoted {
-                kind,
-                value: value
-                    .expect("a quote receives its value before finishing")
-                    .into(),
-            },
+            ValueFrame::Prefixed { prefix, value, .. } => {
+                prefix.wrap(value.expect("a prefix receives its value before finishing"))
+            }
         }
     }
 }
@@ -337,8 +355,15 @@ fn convert(notation: &Spanned<ENotation>) -> Result<Converted<'_>, ValueError> {
             }));
         }
         ENotation::Quoted { kind, notation } => {
-            return Ok(Converted::Frame(ValueFrame::Quoted {
-                kind: *kind,
+            return Ok(Converted::Frame(ValueFrame::Prefixed {
+                prefix: Prefix::Quote(*kind),
+                notation: Some(notation),
+                value: None,
+            }));
+        }
+        ENotation::Tagged { tag, notation } => {
+            return Ok(Converted::Frame(ValueFrame::Prefixed {
+                prefix: Prefix::Tag(tag.value.clone()),
                 notation: Some(notation),
                 value: None,
             }));
@@ -430,6 +455,10 @@ impl Display for Value {
             Value::Quoted { kind, value } => {
                 pieces.node(value);
                 write!(formatter, "{}", kind.prefix())
+            }
+            Value::Tagged { tag, value } => {
+                pieces.node(value);
+                write!(formatter, "#^{tag} ")
             }
         })
     }

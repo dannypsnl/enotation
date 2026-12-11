@@ -146,6 +146,7 @@ fn has_notation_children(notation: &Spanned<ENotation>) -> bool {
             | ENotation::Set { .. }
             | ENotation::Object { .. }
             | ENotation::Quoted { .. }
+            | ENotation::Tagged { .. }
     )
 }
 
@@ -164,7 +165,7 @@ fn dismantle_notations(mut pending: Vec<Spanned<ENotation>>) {
                     .map(|entry| entry.value)
                     .filter(has_notation_children),
             ),
-            ENotation::Quoted { mut notation, .. } => {
+            ENotation::Quoted { mut notation, .. } | ENotation::Tagged { mut notation, .. } => {
                 let quoted = notation.take();
                 if has_notation_children(&quoted) {
                     pending.push(quoted);
@@ -213,7 +214,12 @@ impl Drop for BoxedNotation {
 fn has_value_children(value: &Value) -> bool {
     matches!(
         value,
-        Value::List(_) | Value::Vector(_) | Value::Set(_) | Value::Object(_) | Value::Quoted { .. }
+        Value::List(_)
+            | Value::Vector(_)
+            | Value::Set(_)
+            | Value::Object(_)
+            | Value::Quoted { .. }
+            | Value::Tagged { .. }
     )
 }
 
@@ -233,7 +239,7 @@ fn dismantle_values(mut pending: Vec<Value>) {
                     .into_values()
                     .filter(has_value_children),
             ),
-            Value::Quoted { mut value, .. } => {
+            Value::Quoted { mut value, .. } | Value::Tagged { mut value, .. } => {
                 let quoted = value.take();
                 if has_value_children(&quoted) {
                     pending.push(quoted);

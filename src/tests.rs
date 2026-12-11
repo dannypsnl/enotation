@@ -327,6 +327,42 @@ fn parse_syntaxing() {
 }
 
 #[test]
+fn parse_tagged() {
+    assert_snapshot!(notation("#^myapp/point {x : 1, y : 2}"), @"#^myapp/point {x : 1, y : 2}");
+    assert_snapshot!(notation("#^a/b\"s\""), @r#"#^a/b "s""#);
+    assert_snapshot!(notation("#^a/b ; note\n #^c/d 1"), @"#^a/b #^c/d 1");
+    assert_snapshot!(notation("'#^a/b x"), @"'#^a/b x");
+    assert_snapshot!(notation("(1 #;#^a/b x 2)"), @"(1 2)");
+    assert_snapshot!(notation("#^a/b #;x y"), @"#^a/b y");
+    let ENotation::List { elements, .. } = unspanned("(#^time/instant \"2026\")") else {
+        panic!("expected a list");
+    };
+    let Some(Spanned {
+        span,
+        value: ENotation::Tagged { tag, notation },
+    }) = elements.into_iter().next()
+    else {
+        panic!("expected a tagged notation");
+    };
+    assert_eq!(span, crate::Span { start: 1, end: 22 });
+    assert_eq!(tag.value, "time/instant");
+    assert_eq!(tag.span, crate::Span { start: 3, end: 15 });
+    assert!(matches!(notation.into_inner().value, ENotation::String(text) if text == "2026"));
+}
+
+#[test]
+fn invalid_tagged() {
+    let error = |source: &str| parse_notation(source).unwrap_err().to_string();
+    assert_snapshot!(error("#^point 1"), @"1:3: tag `point` is not of the form `prefix/name`");
+    assert_snapshot!(error("#^ 1"), @"1:3: expected a tag name after `#^`");
+    assert_snapshot!(error("#^/b 1"), @"1:3: tag `/b` is not of the form `prefix/name`");
+    assert_snapshot!(error("#^a/ 1"), @"1:3: tag `a/` is not of the form `prefix/name`");
+    assert_snapshot!(error("#^1/2 1"), @"1:3: tag `1/2` is not of the form `prefix/name`");
+    assert_snapshot!(error("#^a/b"), @"1:6: unexpected end of input");
+    assert_snapshot!(error("(#^a/b)"), @"1:7: unexpected `)`");
+}
+
+#[test]
 fn parse_random_notation_should_work() {
     assert_snapshot!(notation("1"), @"1");
     assert_snapshot!(notation("#f"), @"#f");
@@ -410,6 +446,7 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
         ("{a : ", "}"),
         ("'", ""),
         ("#{", "}"),
+        ("#^a/b ", ""),
     ] {
         let source = format!("{}1{}", open.repeat(depth), close.repeat(depth));
         let notation = notation(&source);
@@ -425,6 +462,7 @@ fn encode_nesting_overhead(open: &str) -> usize {
     match open {
         "'" => 1,
         "{a : " => 4,
+        "#^a/b " => 5,
         _ => 2,
     }
 }
@@ -573,6 +611,24 @@ mod events {
                 }),
                 identifier("e", 20),
                 Event::Close { end: 22 },
+            ]
+        );
+    }
+
+    #[test]
+    fn tags_open_a_container() {
+        assert_eq!(
+            events("#^a/b x"),
+            [
+                Event::Open {
+                    container: Container::Tagged(Spanned {
+                        span: Span { start: 2, end: 5 },
+                        value: "a/b".to_string(),
+                    }),
+                    start: 0,
+                },
+                identifier("x", 6),
+                Event::Close { end: 7 },
             ]
         );
     }
@@ -893,6 +949,10 @@ mod binary_encoding {
         );
         assert_eq!(encode("#,@a"), [0x17, 0x0A, 0x01, 0x61]);
         assert_eq!(
+            encode("#^a/b 1"),
+            [0x0F, 0x03, 0x61, 0x2F, 0x62, 0x06, 0x01, 0x01]
+        );
+        assert_eq!(
             encode("{b : #t, a : #f}"),
             [0x0E, 0x02, 0x01, 0x61, 0x00, 0x01, 0x62, 0x01]
         );
@@ -928,6 +988,8 @@ mod binary_encoding {
             ("#(1)", "(1)"),
             ("#{1}", "(1)"),
             ("#\\a", "\"a\""),
+            ("#^a/b x", "#^a/c x"),
+            ("#^a/b x", "'x"),
             ("+inf.0", "-inf.0"),
         ] {
             assert_ne!(encode(left), encode(right), "`{left}` and `{right}`");
@@ -937,8 +999,8 @@ mod binary_encoding {
     #[test]
     fn decodes_back_to_canonical_text() {
         assert_snapshot!(
-            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| 123456789012345678901234567890)"#),
-            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| 123456789012345678901234567890)"#
+            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #^p/q [1.50] 123456789012345678901234567890)"#),
+            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) 123456789012345678901234567890)"#
         );
     }
 
@@ -1058,6 +1120,12 @@ mod binary_encoding {
                 matches!(kind, UnexpectedEndOfInput)
             }),
             (&too_deep, 256, |kind| matches!(kind, NestingTooDeep)),
+            (&[0x0F, 0x01, 0x61, 0x01], 1, |kind| {
+                matches!(kind, InvalidTagName)
+            }),
+            (&[0x0F, 0x03, 0x61, 0x2F, 0x62], 5, |kind| {
+                matches!(kind, UnexpectedEndOfInput)
+            }),
         ];
         for (bytes, expected_offset, expected_kind) in cases {
             let (offset, kind) = decode_error(bytes);

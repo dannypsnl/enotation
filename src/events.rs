@@ -3,18 +3,19 @@ use std::io::{self, BufRead};
 use crate::line_index::LineIndex;
 use crate::parser::{
     Input, ParseResult, atom, boolean, character, describe, expect_text, is_atom_character,
-    object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string,
+    object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string, tag_name,
 };
 use crate::stream::{CharactersUntilReadError, ReaderCharacters, StreamError};
 use crate::syntax::{Delimiter, QuoteKind, Scalar, Spanned};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
     List(Delimiter),
     Vector(Delimiter),
     Set,
     Object,
     Quoted(QuoteKind),
+    Tagged(Spanned<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +82,7 @@ enum ObjectProgress {
 enum FrameState {
     Sequence(Sequence),
     Object(ObjectProgress),
-    Quoted,
+    Prefixed,
     DatumComment,
 }
 
@@ -204,9 +205,38 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
     ) -> ParseResult<()> {
         let start = self.input.offset();
         expect_text(text)(&mut self.input)?;
+        self.push_frame(run, algebra, state, container, start);
+        Ok(())
+    }
+
+    fn push_frame<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+        state: FrameState,
+        container: Container,
+        start: usize,
+    ) {
         let partial = self.recording().then(|| algebra.open(container, start));
         run.frames.push(Frame { state, partial });
         run.step = Step::Resume;
+    }
+
+    fn open_tagged<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
+        let start = self.input.offset();
+        expect_text("#^")(&mut self.input)?;
+        let tag = spanned(tag_name)(&mut self.input)?;
+        self.push_frame(
+            run,
+            algebra,
+            FrameState::Prefixed,
+            Container::Tagged(tag),
+            start,
+        );
         Ok(())
     }
 
@@ -236,7 +266,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         self.open(
             run,
             algebra,
-            FrameState::Quoted,
+            FrameState::Prefixed,
             Container::Quoted(kind),
             kind.prefix(),
         )
@@ -283,6 +313,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
                 Some('\\') => self.scalar(run, algebra, character),
                 Some('%') => self.scalar(run, algebra, atom),
+                Some('^') => self.open_tagged(run, algebra),
                 _ => self.scalar(run, algebra, boolean),
             },
             Some(start) if is_atom_character(start) => self.scalar(run, algebra, atom),
@@ -402,7 +433,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                     _ => self.input.error("expected `,` or `}`"),
                 },
             },
-            FrameState::Quoted | FrameState::DatumComment => {
+            FrameState::Prefixed | FrameState::DatumComment => {
                 run.step = Step::Begin;
                 Ok(())
             }
@@ -434,8 +465,8 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                     algebra.give(partial, child);
                 }
             }
-            FrameState::Quoted => {
-                let frame = run.frames.pop().expect("the quote frame is open");
+            FrameState::Prefixed => {
+                let frame = run.frames.pop().expect("the prefix frame is open");
                 let end = self.input.offset();
                 run.step = Step::Completed(frame.partial.map(|mut partial| {
                     if let Some(child) = output {
