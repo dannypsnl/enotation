@@ -1,8 +1,11 @@
+use std::io::{self, BufRead};
+
 use crate::line_index::LineIndex;
 use crate::parser::{
     Input, ParseResult, atom, boolean, character, describe, expect_text, is_atom_character,
     object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string,
 };
+use crate::stream::{CharactersUntilReadError, ReaderCharacters, StreamError};
 use crate::syntax::{Delimiter, QuoteKind, Scalar, Spanned};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +23,17 @@ pub enum Event {
     Key(Spanned<String>),
     Scalar(Spanned<Scalar>),
     Close { end: usize },
+}
+
+pub trait NotationAlgebra {
+    type Partial;
+    type Output;
+
+    fn open(&mut self, container: Container, start: usize) -> Self::Partial;
+    fn key(&mut self, partial: &mut Self::Partial, key: Spanned<String>);
+    fn scalar(&mut self, scalar: Spanned<Scalar>) -> Self::Output;
+    fn give(&mut self, partial: &mut Self::Partial, child: Self::Output);
+    fn close(&mut self, partial: Self::Partial, end: usize) -> Self::Output;
 }
 
 #[derive(Clone, Copy)]
@@ -64,42 +78,59 @@ enum ObjectProgress {
     AfterEntry,
 }
 
-enum Frame {
+enum FrameState {
     Sequence(Sequence),
     Object(ObjectProgress),
     Quoted,
     DatumComment,
 }
 
-enum Step {
+struct Frame<Partial> {
+    state: FrameState,
+    partial: Option<Partial>,
+}
+
+enum Step<Output> {
     Begin,
     Resume,
-    Completed,
+    Completed(Option<Output>),
     Ended,
 }
 
-pub struct NotationEvents<Source> {
-    input: Input<Source>,
-    frames: Vec<Frame>,
-    step: Step,
-    open_datum_comments: usize,
-    accepting_notations: bool,
-    finished: bool,
+pub(crate) struct Run<Partial, Output> {
+    frames: Vec<Frame<Partial>>,
+    step: Step<Output>,
 }
 
-impl<Source: Iterator<Item = char>> NotationEvents<Source> {
-    pub fn new(characters: impl IntoIterator<IntoIter = Source>) -> Self {
+impl<Partial, Output> Run<Partial, Output> {
+    pub(crate) fn new() -> Self {
         Self {
-            input: Input::new(characters.into_iter()),
             frames: Vec::new(),
             step: Step::Resume,
-            open_datum_comments: 0,
-            accepting_notations: true,
-            finished: false,
         }
     }
 
-    pub fn line_index(&self) -> &LineIndex {
+    fn ended(&self) -> bool {
+        matches!(self.step, Step::Ended)
+    }
+}
+
+pub(crate) struct Machine<Source> {
+    input: Input<Source>,
+    open_datum_comments: usize,
+    accepting_notations: bool,
+}
+
+impl<Source: Iterator<Item = char>> Machine<Source> {
+    pub(crate) fn new(source: Source) -> Self {
+        Self {
+            input: Input::new(source),
+            open_datum_comments: 0,
+            accepting_notations: true,
+        }
+    }
+
+    pub(crate) fn line_index(&self) -> &LineIndex {
         self.input.line_index()
     }
 
@@ -111,145 +142,212 @@ impl<Source: Iterator<Item = char>> NotationEvents<Source> {
         self.input.error(message)
     }
 
-    pub(crate) fn expect_no_more_notations(&mut self) -> ParseResult<()> {
-        self.accepting_notations = false;
-        match self.next_event()? {
-            None => Ok(()),
-            Some(event) => unreachable!("no event follows the last notation, got {event:?}"),
-        }
-    }
-
-    pub fn next_event(&mut self) -> ParseResult<Option<Event>> {
+    pub(crate) fn next_output<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<Option<Algebra::Output>> {
         loop {
-            let event = match self.step {
-                Step::Begin => self.begin()?,
-                Step::Resume => self.resume()?,
-                Step::Completed => self.complete(),
-                Step::Ended => return Ok(None),
-            };
-            if let Some(event) = event
-                && self.open_datum_comments == 0
-            {
-                return Ok(Some(event));
+            if let Some(output) = self.transition(run, algebra)? {
+                return Ok(Some(output));
+            }
+            if run.ended() {
+                return Ok(None);
             }
         }
     }
 
-    fn open(
+    pub(crate) fn expect_no_more_notations<Algebra: NotationAlgebra>(
         &mut self,
-        frame: Frame,
-        container: Container,
-        text: &'static str,
-    ) -> ParseResult<Option<Event>> {
-        let start = self.input.offset();
-        expect_text(text)(&mut self.input)?;
-        self.frames.push(frame);
-        self.step = Step::Resume;
-        Ok(Some(Event::Open { container, start }))
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
+        self.accepting_notations = false;
+        match self.next_output(run, algebra)? {
+            None => Ok(()),
+            Some(_) => unreachable!("no notation is accepted after the last one"),
+        }
     }
 
-    fn open_sequence(&mut self, sequence: Sequence) -> ParseResult<Option<Event>> {
+    fn recording(&self) -> bool {
+        self.open_datum_comments == 0
+    }
+
+    fn transition<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<Option<Algebra::Output>> {
+        match run.step {
+            Step::Begin => {
+                run.step = Step::Resume;
+                self.begin(run, algebra).map(|()| None)
+            }
+            Step::Resume => self.resume(run, algebra).map(|()| None),
+            Step::Completed(_) => {
+                let Step::Completed(output) = std::mem::replace(&mut run.step, Step::Resume) else {
+                    unreachable!("the step was completed");
+                };
+                Ok(self.complete(run, algebra, output))
+            }
+            Step::Ended => Ok(None),
+        }
+    }
+
+    fn open<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+        state: FrameState,
+        container: Container,
+        text: &'static str,
+    ) -> ParseResult<()> {
+        let start = self.input.offset();
+        expect_text(text)(&mut self.input)?;
+        let partial = self.recording().then(|| algebra.open(container, start));
+        run.frames.push(Frame { state, partial });
+        run.step = Step::Resume;
+        Ok(())
+    }
+
+    fn open_sequence<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+        sequence: Sequence,
+    ) -> ParseResult<()> {
         self.open(
-            Frame::Sequence(sequence),
+            run,
+            algebra,
+            FrameState::Sequence(sequence),
             sequence.container(),
             sequence.open(),
         )
     }
 
-    fn open_quoted(&mut self) -> ParseResult<Option<Event>> {
+    fn open_quoted<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
         let Some(kind) = quote_kind(&mut self.input) else {
             return self.input.error("expected a quote prefix");
         };
-        self.open(Frame::Quoted, Container::Quoted(kind), kind.prefix())
+        self.open(
+            run,
+            algebra,
+            FrameState::Quoted,
+            Container::Quoted(kind),
+            kind.prefix(),
+        )
     }
 
-    fn scalar(
+    fn scalar<Algebra: NotationAlgebra>(
         &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
         parser: impl Fn(&mut Input<Source>) -> ParseResult<Scalar>,
-    ) -> ParseResult<Option<Event>> {
+    ) -> ParseResult<()> {
         let scalar = spanned(parser)(&mut self.input)?;
-        self.step = Step::Completed;
-        Ok(Some(Event::Scalar(scalar)))
+        let output = self.recording().then(|| algebra.scalar(scalar));
+        run.step = Step::Completed(output);
+        Ok(())
     }
 
-    fn begin(&mut self) -> ParseResult<Option<Event>> {
+    fn begin<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
         match self.input.peek() {
-            Some('(') => self.open_sequence(Sequence::List(Delimiter::Parenthesis)),
-            Some('[') => self.open_sequence(Sequence::List(Delimiter::Bracket)),
+            Some('(') => self.open_sequence(run, algebra, Sequence::List(Delimiter::Parenthesis)),
+            Some('[') => self.open_sequence(run, algebra, Sequence::List(Delimiter::Bracket)),
             Some('{') => self.open(
-                Frame::Object(ObjectProgress::ExpectingKey),
+                run,
+                algebra,
+                FrameState::Object(ObjectProgress::ExpectingKey),
                 Container::Object,
                 "{",
             ),
-            Some('\'' | '`' | ',') => self.open_quoted(),
-            Some('"') => self.scalar(string),
-            Some('|') => self.scalar(|input| quoted_identifier(input).map(Scalar::Identifier)),
+            Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
+            Some('"') => self.scalar(run, algebra, string),
+            Some('|') => self.scalar(run, algebra, |input| {
+                quoted_identifier(input).map(Scalar::Identifier)
+            }),
             Some('#') => match self.input.peek_nth(1) {
-                Some('(') => self.open_sequence(Sequence::Vector(Delimiter::Parenthesis)),
-                Some('[') => self.open_sequence(Sequence::Vector(Delimiter::Bracket)),
-                Some('{') => self.open_sequence(Sequence::Set),
-                Some('\'' | '`' | ',') => self.open_quoted(),
-                Some('\\') => self.scalar(character),
-                Some('%') => self.scalar(atom),
-                _ => self.scalar(boolean),
+                Some('(') => {
+                    self.open_sequence(run, algebra, Sequence::Vector(Delimiter::Parenthesis))
+                }
+                Some('[') => self.open_sequence(run, algebra, Sequence::Vector(Delimiter::Bracket)),
+                Some('{') => self.open_sequence(run, algebra, Sequence::Set),
+                Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
+                Some('\\') => self.scalar(run, algebra, character),
+                Some('%') => self.scalar(run, algebra, atom),
+                _ => self.scalar(run, algebra, boolean),
             },
-            Some(start) if is_atom_character(start) => self.scalar(atom),
+            Some(start) if is_atom_character(start) => self.scalar(run, algebra, atom),
             Some(unexpected) => self.input.error(format!("unexpected `{unexpected}`")),
             None => self.input.error("unexpected end of input"),
         }
     }
 
-    fn close(&mut self, text: &'static str) -> ParseResult<Option<Event>> {
-        expect_text(text)(&mut self.input)?;
-        self.frames.pop();
-        self.step = Step::Completed;
-        Ok(Some(Event::Close {
-            end: self.input.offset(),
-        }))
+    fn close_after_peeked_closer<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) {
+        self.input.advance();
+        let frame = run.frames.pop().expect("a frame is open");
+        let end = self.input.offset();
+        run.step = Step::Completed(frame.partial.map(|partial| algebra.close(partial, end)));
     }
 
-    fn resume(&mut self) -> ParseResult<Option<Event>> {
+    fn resume<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
         if skip_until_datum_comment(&mut self.input) {
-            self.frames.push(Frame::DatumComment);
+            run.frames.push(Frame {
+                state: FrameState::DatumComment,
+                partial: None,
+            });
             self.open_datum_comments += 1;
-            return Ok(None);
+            return Ok(());
         }
-        let Some(frame) = self.frames.last_mut() else {
+        let Some(frame) = run.frames.last_mut() else {
             match self.input.peek() {
-                None => self.step = Step::Ended,
-                Some(_) if self.accepting_notations => self.step = Step::Begin,
+                None => run.step = Step::Ended,
+                Some(_) if self.accepting_notations => run.step = Step::Begin,
                 Some(unexpected) => return self.input.error(format!("unexpected `{unexpected}`")),
             }
-            return Ok(None);
+            return Ok(());
         };
-        match frame {
-            Frame::Sequence(sequence) => {
+        match &mut frame.state {
+            FrameState::Sequence(sequence) => {
                 let close = sequence.close();
                 match self.input.peek() {
                     Some(next) if next == close => {
-                        self.input.advance();
-                        self.frames.pop();
-                        self.step = Step::Completed;
-                        Ok(Some(Event::Close {
-                            end: self.input.offset(),
-                        }))
+                        self.close_after_peeked_closer(run, algebra);
+                        Ok(())
                     }
                     None => self
                         .input
                         .error(format!("expected `{close}` before end of input")),
                     Some(_) => {
-                        self.step = Step::Begin;
-                        Ok(None)
+                        run.step = Step::Begin;
+                        Ok(())
                     }
                 }
             }
-            Frame::Object(progress) => match progress {
+            FrameState::Object(progress) => match progress {
                 ObjectProgress::ExpectingKey => {
                     if self.input.peek() == Some('}') {
-                        return self.close("}");
+                        self.close_after_peeked_closer(run, algebra);
+                        return Ok(());
                     }
                     *progress = ObjectProgress::AfterKey(spanned(object_key)(&mut self.input)?);
-                    Ok(None)
+                    Ok(())
                 }
                 ObjectProgress::AfterKey(key) => {
                     let found = self.input.peek();
@@ -267,7 +365,7 @@ impl<Source: Iterator<Item = char>> NotationEvents<Source> {
                         unreachable!("progress is after a key");
                     };
                     *progress = ObjectProgress::AfterColon(key);
-                    Ok(None)
+                    Ok(())
                 }
                 ObjectProgress::AfterColon(key) => {
                     if let found @ (None | Some('}')) = self.input.peek() {
@@ -282,8 +380,11 @@ impl<Source: Iterator<Item = char>> NotationEvents<Source> {
                     else {
                         unreachable!("progress is after a colon");
                     };
-                    self.step = Step::Begin;
-                    Ok(Some(Event::Key(key)))
+                    if let Some(partial) = &mut frame.partial {
+                        algebra.key(partial, key);
+                    }
+                    run.step = Step::Begin;
+                    Ok(())
                 }
                 ObjectProgress::AwaitingValue => {
                     unreachable!("an object awaiting its value is never resumed")
@@ -292,58 +393,145 @@ impl<Source: Iterator<Item = char>> NotationEvents<Source> {
                     Some(',') => {
                         self.input.advance();
                         *progress = ObjectProgress::ExpectingKey;
-                        Ok(None)
+                        Ok(())
                     }
-                    Some('}') => self.close("}"),
+                    Some('}') => {
+                        self.close_after_peeked_closer(run, algebra);
+                        Ok(())
+                    }
                     _ => self.input.error("expected `,` or `}`"),
                 },
             },
-            Frame::Quoted | Frame::DatumComment => {
-                self.step = Step::Begin;
-                Ok(None)
+            FrameState::Quoted | FrameState::DatumComment => {
+                run.step = Step::Begin;
+                Ok(())
             }
         }
     }
 
-    fn complete(&mut self) -> Option<Event> {
-        self.step = Step::Resume;
-        match self.frames.last_mut()? {
-            Frame::Sequence(_) => None,
-            Frame::Object(progress) => {
+    fn complete<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+        output: Option<Algebra::Output>,
+    ) -> Option<Algebra::Output> {
+        let Some(frame) = run.frames.last_mut() else {
+            return output;
+        };
+        match &mut frame.state {
+            FrameState::Sequence(_) => {
+                if let (Some(partial), Some(child)) = (&mut frame.partial, output) {
+                    algebra.give(partial, child);
+                }
+            }
+            FrameState::Object(progress) => {
                 let ObjectProgress::AwaitingValue =
                     std::mem::replace(progress, ObjectProgress::AfterEntry)
                 else {
                     unreachable!("an object completes a notation only as a value");
                 };
-                None
+                if let (Some(partial), Some(child)) = (&mut frame.partial, output) {
+                    algebra.give(partial, child);
+                }
             }
-            Frame::Quoted => {
-                self.frames.pop();
-                self.step = Step::Completed;
-                Some(Event::Close {
-                    end: self.input.offset(),
-                })
+            FrameState::Quoted => {
+                let frame = run.frames.pop().expect("the quote frame is open");
+                let end = self.input.offset();
+                run.step = Step::Completed(frame.partial.map(|mut partial| {
+                    if let Some(child) = output {
+                        algebra.give(&mut partial, child);
+                    }
+                    algebra.close(partial, end)
+                }));
             }
-            Frame::DatumComment => {
-                self.frames.pop();
+            FrameState::DatumComment => {
+                run.frames.pop();
                 self.open_datum_comments -= 1;
-                None
+            }
+        }
+        None
+    }
+}
+
+struct EventRecorder {
+    event: Option<Event>,
+}
+
+impl NotationAlgebra for EventRecorder {
+    type Partial = ();
+    type Output = ();
+
+    fn open(&mut self, container: Container, start: usize) {
+        self.event = Some(Event::Open { container, start });
+    }
+
+    fn key(&mut self, _partial: &mut (), key: Spanned<String>) {
+        self.event = Some(Event::Key(key));
+    }
+
+    fn scalar(&mut self, scalar: Spanned<Scalar>) {
+        self.event = Some(Event::Scalar(scalar));
+    }
+
+    fn give(&mut self, _partial: &mut (), _child: ()) {}
+
+    fn close(&mut self, _partial: (), end: usize) {
+        self.event = Some(Event::Close { end });
+    }
+}
+
+pub struct NotationEvents<Source> {
+    machine: Machine<CharactersUntilReadError<Source>>,
+    run: Run<(), ()>,
+    recorder: EventRecorder,
+    finished: bool,
+}
+
+impl<Reader: BufRead> NotationEvents<ReaderCharacters<Reader>> {
+    pub fn new(reader: Reader) -> Self {
+        Self::from_characters(ReaderCharacters::new(reader))
+    }
+}
+
+impl<Source: Iterator<Item = io::Result<char>>> NotationEvents<Source> {
+    pub fn from_characters(characters: impl IntoIterator<IntoIter = Source>) -> Self {
+        Self {
+            machine: Machine::new(CharactersUntilReadError::new(characters.into_iter())),
+            run: Run::new(),
+            recorder: EventRecorder { event: None },
+            finished: false,
+        }
+    }
+
+    pub fn line_index(&self) -> &LineIndex {
+        self.machine.line_index()
+    }
+
+    fn next_parsed_event(&mut self) -> ParseResult<Option<Event>> {
+        loop {
+            self.machine.transition(&mut self.run, &mut self.recorder)?;
+            if let Some(event) = self.recorder.event.take() {
+                return Ok(Some(event));
+            }
+            if self.run.ended() {
+                return Ok(None);
             }
         }
     }
 }
 
-impl<Source: Iterator<Item = char>> Iterator for NotationEvents<Source> {
-    type Item = ParseResult<Event>;
+impl<Source: Iterator<Item = io::Result<char>>> Iterator for NotationEvents<Source> {
+    type Item = Result<Event, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {
             return None;
         }
-        let result = self.next_event().transpose();
-        if !matches!(result, Some(Ok(_))) {
-            self.finished = true;
+        let result = self.next_parsed_event();
+        if let Ok(Some(event)) = result {
+            return Some(Ok(event));
         }
-        result
+        self.finished = true;
+        self.machine.source().stop_reason(result.err())
     }
 }

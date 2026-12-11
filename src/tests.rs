@@ -495,10 +495,15 @@ fn report_error_position() {
 }
 
 mod events {
-    use crate::{Container, Delimiter, Event, NotationEvents, QuoteKind, Scalar, Span, Spanned};
+    use std::io;
+
+    use crate::{
+        Container, Delimiter, Event, NotationAlgebra, NotationEvents, NotationStream, QuoteKind,
+        Scalar, Span, Spanned, StreamError, parse_notations_with_algebra,
+    };
 
     fn events(source: &str) -> Vec<Event> {
-        NotationEvents::new(source.chars())
+        NotationEvents::new(source.as_bytes())
             .collect::<Result<_, _>>()
             .unwrap()
     }
@@ -546,7 +551,7 @@ mod events {
 
     #[test]
     fn events_stop_after_an_error() {
-        let mut events = NotationEvents::new("(a ]".chars());
+        let mut events = NotationEvents::new("(a ]".as_bytes());
         assert!(matches!(events.next(), Some(Ok(Event::Open { .. }))));
         assert!(matches!(events.next(), Some(Ok(Event::Scalar(_)))));
         let error = events.next().unwrap().unwrap_err();
@@ -555,12 +560,62 @@ mod events {
     }
 
     #[test]
+    fn events_report_read_failures_of_their_source() {
+        let characters = "(a b"
+            .chars()
+            .map(Ok)
+            .chain([Err(io::Error::other("lost"))]);
+        let results: Vec<_> = NotationEvents::from_characters(characters).collect();
+        assert_eq!(results.len(), 4);
+        assert!(
+            matches!(&results[3], Err(StreamError::Read(error)) if error.to_string() == "lost")
+        );
+    }
+
+    struct Depth;
+
+    impl NotationAlgebra for Depth {
+        type Partial = usize;
+        type Output = usize;
+
+        fn open(&mut self, _container: Container, _start: usize) -> usize {
+            0
+        }
+
+        fn key(&mut self, _partial: &mut usize, _key: Spanned<String>) {}
+
+        fn scalar(&mut self, _scalar: Spanned<Scalar>) -> usize {
+            0
+        }
+
+        fn give(&mut self, deepest_child: &mut usize, child: usize) {
+            *deepest_child = (*deepest_child).max(child);
+        }
+
+        fn close(&mut self, deepest_child: usize, _end: usize) -> usize {
+            deepest_child + 1
+        }
+    }
+
+    #[test]
+    fn algebras_fold_notations_without_a_tree() {
+        assert_eq!(
+            parse_notations_with_algebra("x (a [b #;(c (d))] '{k : #{e}}) ()", &mut Depth).unwrap(),
+            [0, 4, 1]
+        );
+        let depths: Vec<usize> = NotationStream::with_algebra("(((x))) y".as_bytes(), Depth)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(depths, [3, 0]);
+    }
+
+    #[test]
     fn events_do_not_build_the_tree() {
         let depth = 1_000_000;
         let source = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
         let mut deepest = 0usize;
         let mut open = 0usize;
-        for event in NotationEvents::new(source.chars()) {
+        for event in NotationEvents::new(source.as_bytes()) {
             match event.unwrap() {
                 Event::Open { .. } => {
                     open += 1;

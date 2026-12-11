@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
-use crate::events::{Container, Event, NotationEvents};
+use crate::events::{Container, Machine, NotationAlgebra, Run};
 use crate::line_index::{ColumnUnit, LineIndex, SourcePosition};
 use crate::syntax::{
     DecimalLiteral, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Scalar, Span, Spanned,
@@ -169,7 +169,9 @@ pub(crate) fn spanned<Source: CharacterSource, T>(
     }
 }
 
-enum PartialNotation {
+pub struct PartialNotation(PartialNode);
+
+enum PartialNode {
     Sequence {
         container: Container,
         start: usize,
@@ -187,20 +189,20 @@ enum PartialNotation {
     },
 }
 
-impl PartialNotation {
+impl PartialNode {
     fn open(container: Container, start: usize) -> Self {
         match container {
-            Container::Object => PartialNotation::Object {
+            Container::Object => PartialNode::Object {
                 start,
                 entries: Vec::new(),
                 key: None,
             },
-            Container::Quoted(kind) => PartialNotation::Quoted {
+            Container::Quoted(kind) => PartialNode::Quoted {
                 kind,
                 start,
                 notation: None,
             },
-            sequence => PartialNotation::Sequence {
+            sequence => PartialNode::Sequence {
                 container: sequence,
                 start,
                 elements: Vec::new(),
@@ -210,18 +212,18 @@ impl PartialNotation {
 
     fn give(&mut self, notation: Spanned<ENotation>) {
         match self {
-            PartialNotation::Sequence { elements, .. } => elements.push(notation),
-            PartialNotation::Object { entries, key, .. } => entries.push(ObjectEntry {
+            PartialNode::Sequence { elements, .. } => elements.push(notation),
+            PartialNode::Object { entries, key, .. } => entries.push(ObjectEntry {
                 key: key.take().expect("an object value follows its key"),
                 value: notation,
             }),
-            PartialNotation::Quoted { notation: slot, .. } => *slot = Some(notation),
+            PartialNode::Quoted { notation: slot, .. } => *slot = Some(notation),
         }
     }
 
     fn close(self, end: usize) -> Spanned<ENotation> {
         let (start, value) = match self {
-            PartialNotation::Sequence {
+            PartialNode::Sequence {
                 container,
                 start,
                 elements,
@@ -242,10 +244,8 @@ impl PartialNotation {
                     }
                 },
             ),
-            PartialNotation::Object { start, entries, .. } => {
-                (start, ENotation::Object { entries })
-            }
-            PartialNotation::Quoted {
+            PartialNode::Object { start, entries, .. } => (start, ENotation::Object { entries }),
+            PartialNode::Quoted {
                 kind,
                 start,
                 notation,
@@ -264,59 +264,71 @@ impl PartialNotation {
     }
 }
 
-pub(crate) fn next_notation<Source: CharacterSource>(
-    events: &mut NotationEvents<Source>,
-) -> ParseResult<Option<Spanned<ENotation>>> {
-    let mut partial_notations: Vec<PartialNotation> = Vec::new();
-    loop {
-        let Some(event) = events.next_event()? else {
-            return Ok(None);
+pub struct SyntaxTree;
+
+impl NotationAlgebra for SyntaxTree {
+    type Partial = PartialNotation;
+    type Output = Spanned<ENotation>;
+
+    fn open(&mut self, container: Container, start: usize) -> PartialNotation {
+        PartialNotation(PartialNode::open(container, start))
+    }
+
+    fn key(&mut self, partial: &mut PartialNotation, key: Spanned<String>) {
+        let PartialNode::Object { key: slot, .. } = &mut partial.0 else {
+            unreachable!("keys appear only inside objects");
         };
-        let completed = match event {
-            Event::Open { container, start } => {
-                partial_notations.push(PartialNotation::open(container, start));
-                continue;
-            }
-            Event::Key(key) => {
-                let Some(PartialNotation::Object { key: slot, .. }) = partial_notations.last_mut()
-                else {
-                    unreachable!("keys appear only inside objects");
-                };
-                *slot = Some(key);
-                continue;
-            }
-            Event::Scalar(scalar) => Spanned {
-                span: scalar.span,
-                value: ENotation::from(scalar.value),
-            },
-            Event::Close { end } => partial_notations
-                .pop()
-                .expect("every close has an open")
-                .close(end),
-        };
-        match partial_notations.last_mut() {
-            None => return Ok(Some(completed)),
-            Some(partial) => partial.give(completed),
+        *slot = Some(key);
+    }
+
+    fn scalar(&mut self, scalar: Spanned<Scalar>) -> Spanned<ENotation> {
+        Spanned {
+            span: scalar.span,
+            value: ENotation::from(scalar.value),
         }
+    }
+
+    fn give(&mut self, partial: &mut PartialNotation, child: Spanned<ENotation>) {
+        partial.0.give(child);
+    }
+
+    fn close(&mut self, partial: PartialNotation, end: usize) -> Spanned<ENotation> {
+        partial.0.close(end)
     }
 }
 
 pub fn parse_notations(source: &str) -> ParseResult<Vec<Spanned<ENotation>>> {
-    let mut events = NotationEvents::new(source.chars());
-    let mut notations = Vec::new();
-    while let Some(notation) = next_notation(&mut events)? {
-        notations.push(notation);
-    }
-    Ok(notations)
+    parse_notations_with_algebra(source, &mut SyntaxTree)
 }
 
 pub fn parse_notation(source: &str) -> ParseResult<Spanned<ENotation>> {
-    let mut events = NotationEvents::new(source.chars());
-    let Some(notation) = next_notation(&mut events)? else {
-        return events.error_here("unexpected end of input");
+    parse_notation_with_algebra(source, &mut SyntaxTree)
+}
+
+pub fn parse_notations_with_algebra<Algebra: NotationAlgebra>(
+    source: &str,
+    algebra: &mut Algebra,
+) -> ParseResult<Vec<Algebra::Output>> {
+    let mut machine = Machine::new(source.chars());
+    let mut run = Run::new();
+    let mut outputs = Vec::new();
+    while let Some(output) = machine.next_output(&mut run, algebra)? {
+        outputs.push(output);
+    }
+    Ok(outputs)
+}
+
+pub fn parse_notation_with_algebra<Algebra: NotationAlgebra>(
+    source: &str,
+    algebra: &mut Algebra,
+) -> ParseResult<Algebra::Output> {
+    let mut machine = Machine::new(source.chars());
+    let mut run = Run::new();
+    let Some(output) = machine.next_output(&mut run, algebra)? else {
+        return machine.error_here("unexpected end of input");
     };
-    events.expect_no_more_notations()?;
-    Ok(notation)
+    machine.expect_no_more_notations(&mut run, algebra)?;
+    Ok(output)
 }
 
 fn is_delimiter(character: char) -> bool {

@@ -1,10 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, BufRead};
 
-use crate::events::NotationEvents;
+use crate::events::{Machine, NotationAlgebra, Run};
 use crate::line_index::LineIndex;
-use crate::parser::{ParseError, next_notation};
-use crate::syntax::{ENotation, Spanned};
+use crate::parser::{ParseError, SyntaxTree};
 
 #[derive(Debug)]
 pub enum StreamError {
@@ -35,6 +34,10 @@ pub struct ReaderCharacters<Reader> {
 }
 
 impl<Reader: BufRead> ReaderCharacters<Reader> {
+    pub(crate) fn new(reader: Reader) -> Self {
+        Self { reader }
+    }
+
     fn read_byte(&mut self) -> io::Result<Option<u8>> {
         loop {
             let byte = match self.reader.fill_buf() {
@@ -82,9 +85,28 @@ impl<Reader: BufRead> Iterator for ReaderCharacters<Reader> {
     }
 }
 
-struct CharactersUntilReadError<Source> {
+pub(crate) struct CharactersUntilReadError<Source> {
     source: Source,
     read_error: Option<io::Error>,
+}
+
+impl<Source> CharactersUntilReadError<Source> {
+    pub(crate) fn new(source: Source) -> Self {
+        Self {
+            source,
+            read_error: None,
+        }
+    }
+
+    pub(crate) fn stop_reason<T>(
+        &mut self,
+        parse_error: Option<ParseError>,
+    ) -> Option<Result<T, StreamError>> {
+        if let Some(read_error) = self.read_error.take() {
+            return Some(Err(StreamError::Read(read_error)));
+        }
+        parse_error.map(|parse_error| Err(StreamError::Parse(parse_error)))
+    }
 }
 
 impl<Source: Iterator<Item = io::Result<char>>> Iterator for CharactersUntilReadError<Source> {
@@ -104,51 +126,69 @@ impl<Source: Iterator<Item = io::Result<char>>> Iterator for CharactersUntilRead
     }
 }
 
-pub struct NotationStream<Source> {
-    events: NotationEvents<CharactersUntilReadError<Source>>,
+pub struct NotationStream<Source, Algebra: NotationAlgebra = SyntaxTree> {
+    machine: Machine<CharactersUntilReadError<Source>>,
+    run: Run<Algebra::Partial, Algebra::Output>,
+    algebra: Algebra,
     finished: bool,
 }
 
 impl<Reader: BufRead> NotationStream<ReaderCharacters<Reader>> {
     pub fn new(reader: Reader) -> Self {
-        Self::from_characters(ReaderCharacters { reader })
+        Self::from_characters(ReaderCharacters::new(reader))
     }
 }
 
 impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
     pub fn from_characters(characters: impl IntoIterator<IntoIter = Source>) -> Self {
+        Self::from_characters_with_algebra(characters, SyntaxTree)
+    }
+}
+
+impl<Reader: BufRead, Algebra: NotationAlgebra> NotationStream<ReaderCharacters<Reader>, Algebra> {
+    pub fn with_algebra(reader: Reader, algebra: Algebra) -> Self {
+        Self::from_characters_with_algebra(ReaderCharacters::new(reader), algebra)
+    }
+}
+
+impl<Source: Iterator<Item = io::Result<char>>, Algebra: NotationAlgebra>
+    NotationStream<Source, Algebra>
+{
+    pub fn from_characters_with_algebra(
+        characters: impl IntoIterator<IntoIter = Source>,
+        algebra: Algebra,
+    ) -> Self {
         Self {
-            events: NotationEvents::new(CharactersUntilReadError {
-                source: characters.into_iter(),
-                read_error: None,
-            }),
+            machine: Machine::new(CharactersUntilReadError::new(characters.into_iter())),
+            run: Run::new(),
+            algebra,
             finished: false,
         }
     }
 
     pub fn line_index(&self) -> &LineIndex {
-        self.events.line_index()
+        self.machine.line_index()
+    }
+
+    pub fn algebra(&self) -> &Algebra {
+        &self.algebra
     }
 }
 
-impl<Source: Iterator<Item = io::Result<char>>> Iterator for NotationStream<Source> {
-    type Item = Result<Spanned<ENotation>, StreamError>;
+impl<Source: Iterator<Item = io::Result<char>>, Algebra: NotationAlgebra> Iterator
+    for NotationStream<Source, Algebra>
+{
+    type Item = Result<Algebra::Output, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {
             return None;
         }
-        let result = next_notation(&mut self.events);
-        if let Ok(Some(notation)) = result {
-            return Some(Ok(notation));
+        let result = self.machine.next_output(&mut self.run, &mut self.algebra);
+        if let Ok(Some(output)) = result {
+            return Some(Ok(output));
         }
         self.finished = true;
-        if let Some(read_error) = self.events.source().read_error.take() {
-            return Some(Err(StreamError::Read(read_error)));
-        }
-        match result {
-            Ok(_) => None,
-            Err(parse_error) => Some(Err(StreamError::Parse(parse_error))),
-        }
+        self.machine.source().stop_reason(result.err())
     }
 }
