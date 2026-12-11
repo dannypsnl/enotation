@@ -5,7 +5,7 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::parser::decimal_literal_from_text;
 use crate::syntax::{
-    DecimalLiteral, ENotation, ENotationBody, FloatLiteral, QuoteKind, Span, write_character,
+    DecimalLiteral, ENotation, FloatLiteral, QuoteKind, Span, Spanned, write_character,
     write_decimal, write_identifier, write_separated, write_string,
 };
 
@@ -180,11 +180,11 @@ fn decimal_literal_value(literal: &DecimalLiteral) -> Value {
     )
 }
 
-fn values_of(elements: &[ENotation]) -> Result<Vec<Value>, ValueError> {
-    elements.iter().map(ENotation::to_value).collect()
+fn values_of(elements: &[Spanned<ENotation>]) -> Result<Vec<Value>, ValueError> {
+    elements.iter().map(Spanned::to_value).collect()
 }
 
-impl ENotation {
+impl Spanned<ENotation> {
     pub fn to_value(&self) -> Result<Value, ValueError> {
         let fail = |kind| {
             Err(ValueError {
@@ -192,44 +192,42 @@ impl ENotation {
                 kind,
             })
         };
-        Ok(match &self.body {
-            ENotationBody::Boolean(boolean) => Value::Boolean(*boolean),
-            ENotationBody::Character(character) => Value::Character(*character),
-            ENotationBody::Integer(integer) => Value::Integer(integer.clone()),
-            ENotationBody::Rational {
+        Ok(match &self.value {
+            ENotation::Boolean(boolean) => Value::Boolean(*boolean),
+            ENotation::Character(character) => Value::Character(*character),
+            ENotation::Integer(integer) => Value::Integer(integer.clone()),
+            ENotation::Rational {
                 numerator,
                 denominator,
             } => match Value::rational(numerator.clone(), denominator.clone()) {
                 Some(value) => value,
                 None => return fail(ValueErrorKind::ZeroDenominator),
             },
-            ENotationBody::Float(FloatLiteral::Finite(decimal)) => decimal_literal_value(decimal),
-            ENotationBody::Float(FloatLiteral::PositiveInfinity) => Value::PositiveInfinity,
-            ENotationBody::Float(FloatLiteral::NegativeInfinity) => Value::NegativeInfinity,
-            ENotationBody::Float(FloatLiteral::NotANumber) => Value::NotANumber,
-            ENotationBody::String(string) => Value::String(string.clone()),
-            ENotationBody::Identifier(name) => Value::Identifier(name.clone()),
-            ENotationBody::List { elements, .. } => Value::List(values_of(elements)?),
-            ENotationBody::Vector { elements, .. } => Value::Vector(values_of(elements)?),
-            ENotationBody::Set { elements } => {
-                Value::Set(values_of(elements)?.into_iter().collect())
-            }
-            ENotationBody::Object { entries } => {
+            ENotation::Float(FloatLiteral::Finite(decimal)) => decimal_literal_value(decimal),
+            ENotation::Float(FloatLiteral::PositiveInfinity) => Value::PositiveInfinity,
+            ENotation::Float(FloatLiteral::NegativeInfinity) => Value::NegativeInfinity,
+            ENotation::Float(FloatLiteral::NotANumber) => Value::NotANumber,
+            ENotation::String(string) => Value::String(string.clone()),
+            ENotation::Identifier(name) => Value::Identifier(name.clone()),
+            ENotation::List { elements, .. } => Value::List(values_of(elements)?),
+            ENotation::Vector { elements, .. } => Value::Vector(values_of(elements)?),
+            ENotation::Set { elements } => Value::Set(values_of(elements)?.into_iter().collect()),
+            ENotation::Object { entries } => {
                 let mut object = BTreeMap::new();
                 for entry in entries {
-                    if object.contains_key(&entry.key) {
+                    if object.contains_key(&entry.key.value) {
                         return Err(ValueError {
-                            span: entry.key_span,
+                            span: entry.key.span,
                             kind: ValueErrorKind::DuplicateObjectKey {
-                                key: entry.key.clone(),
+                                key: entry.key.value.clone(),
                             },
                         });
                     }
-                    object.insert(entry.key.clone(), entry.value.to_value()?);
+                    object.insert(entry.key.value.clone(), entry.value.to_value()?);
                 }
                 Value::Object(object)
             }
-            ENotationBody::Quoted { kind, notation } => Value::Quoted {
+            ENotation::Quoted { kind, notation } => Value::Quoted {
                 kind: *kind,
                 value: Box::new(notation.to_value()?),
             },

@@ -13,7 +13,7 @@ pub use line_index::{ColumnUnit, LineIndex, SourcePosition};
 pub use parser::{ParseError, parse_notation, parse_notations};
 pub use stream::{NotationStream, ReaderCharacters, StreamError};
 pub use syntax::{
-    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, ObjectEntry, QuoteKind, Span,
+    DecimalLiteral, Delimiter, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Span, Spanned,
 };
 pub use value::{Decimal, Rational, Value, ValueError, ValueErrorKind};
 

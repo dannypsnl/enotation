@@ -4,7 +4,7 @@ use std::str::Chars;
 
 use crate::line_index::{ColumnUnit, LineIndex, SourcePosition};
 use crate::syntax::{
-    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, ObjectEntry, QuoteKind, Span,
+    DecimalLiteral, Delimiter, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Span, Spanned,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,11 +143,14 @@ fn expect_text<Source: CharacterSource>(expected: &'static str) -> impl Parser<S
 
 fn spanned<Source: CharacterSource, T>(
     parser: impl Parser<Source, T>,
-) -> impl Parser<Source, (Span, T)> {
+) -> impl Parser<Source, Spanned<T>> {
     move |input: &mut Input<Source>| {
         let start = input.position();
         let value = parser(input)?;
-        Ok((input.span_since(start), value))
+        Ok(Spanned {
+            span: input.span_since(start),
+            value,
+        })
     }
 }
 
@@ -238,11 +241,11 @@ fn complete<'source, T>(
     }
 }
 
-pub fn parse_notations(source: &str) -> ParseResult<Vec<ENotation>> {
+pub fn parse_notations(source: &str) -> ParseResult<Vec<Spanned<ENotation>>> {
     complete(source, notations)
 }
 
-pub fn parse_notation(source: &str) -> ParseResult<ENotation> {
+pub fn parse_notation(source: &str) -> ParseResult<Spanned<ENotation>> {
     complete(source, notation)
 }
 
@@ -278,7 +281,9 @@ pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) ->
     }
 }
 
-fn notations<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Vec<ENotation>> {
+fn notations<Source: CharacterSource>(
+    input: &mut Input<Source>,
+) -> ParseResult<Vec<Spanned<ENotation>>> {
     let mut notations = Vec::new();
     loop {
         skip_trivia(input)?;
@@ -291,19 +296,20 @@ fn notations<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<
 
 pub(crate) fn notation<Source: CharacterSource>(
     input: &mut Input<Source>,
-) -> ParseResult<ENotation> {
-    let (span, body) = spanned(notation_body)(input)?;
-    Ok(ENotation { span, body })
+) -> ParseResult<Spanned<ENotation>> {
+    spanned(unspanned_notation)(input)
 }
 
-fn notation_body<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn unspanned_notation<Source: CharacterSource>(
+    input: &mut Input<Source>,
+) -> ParseResult<ENotation> {
     match input.peek() {
         Some('(') => list(Delimiter::Parenthesis)(input),
         Some('[') => list(Delimiter::Bracket)(input),
         Some('{') => object(input),
         Some('\'' | '`' | ',') => quoted(input),
         Some('"') => string(input),
-        Some('|') => quoted_identifier(input).map(ENotationBody::Identifier),
+        Some('|') => quoted_identifier(input).map(ENotation::Identifier),
         Some('#') => hash_notation(input),
         Some(start) if is_atom_character(start) => atom(input),
         Some(unexpected) => input.error(format!("unexpected `{unexpected}`")),
@@ -311,7 +317,7 @@ fn notation_body<Source: CharacterSource>(input: &mut Input<Source>) -> ParseRes
     }
 }
 
-fn hash_notation<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn hash_notation<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     match input.peek_nth(1) {
         Some('(') => vector(Delimiter::Parenthesis)(input),
         Some('[') => vector(Delimiter::Bracket)(input),
@@ -340,18 +346,18 @@ fn quote_kind<Source: CharacterSource>(input: &mut Input<Source>) -> Option<Quot
     }
 }
 
-fn quoted<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn quoted<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     let Some(kind) = quote_kind(input) else {
         return input.error("expected a quote prefix");
     };
     let notation = prefixed(kind.prefix(), notation)(input)?;
-    Ok(ENotationBody::Quoted {
+    Ok(ENotation::Quoted {
         kind,
         notation: Box::new(notation),
     })
 }
 
-fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     let start = input.position();
     expect_text("#")(input)?;
     let value = match input.advance() {
@@ -362,17 +368,17 @@ fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<EN
     if input.peek().is_some_and(is_atom_character) {
         return input.error_at(start, "unknown `#` syntax");
     }
-    Ok(ENotationBody::Boolean(value))
+    Ok(ENotation::Boolean(value))
 }
 
-fn character<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn character<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     expect_text("#\\")(input)?;
     let start = input.position();
     let Some(first) = input.advance() else {
         return input.error("expected a character after `#\\`");
     };
     if !(first.is_alphabetic() && input.peek().is_some_and(char::is_alphabetic)) {
-        return Ok(ENotationBody::Character(first));
+        return Ok(ENotation::Character(first));
     }
     let name = format!("{first}{}", input.advance_while(char::is_alphabetic));
     let value = match name.as_str() {
@@ -382,15 +388,15 @@ fn character<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<
         "tab" => '\t',
         name => return input.error_at(start, format!("unknown character name `{name}`")),
     };
-    Ok(ENotationBody::Character(value))
+    Ok(ENotation::Character(value))
 }
 
-fn string<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn string<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     expect_text("\"")(input)?;
     let mut value = String::new();
     loop {
         match input.advance() {
-            Some('"') => return Ok(ENotationBody::String(value)),
+            Some('"') => return Ok(ENotation::String(value)),
             Some('\\') => {
                 let escape = input.position();
                 value.push(match input.advance() {
@@ -431,7 +437,7 @@ fn object_key<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult
     match input.peek() {
         Some('|') => quoted_identifier(input),
         Some(first) if is_atom_character(first) => match atom(input)? {
-            ENotationBody::Identifier(name) => Ok(name),
+            ENotation::Identifier(name) => Ok(name),
             number => input.error_at(
                 start,
                 format!("object key must be an identifier, found number `{number}`"),
@@ -534,7 +540,7 @@ fn classify_atom(text: &str) -> AtomClass {
     }
 }
 
-fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     let start = input.position();
     let text = input.advance_while(is_atom_character);
     if text.is_empty() {
@@ -542,13 +548,13 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
     }
     let digits = || text.replace('_', "");
     match classify_atom(&text) {
-        AtomClass::Integer => Ok(ENotationBody::Integer(
+        AtomClass::Integer => Ok(ENotation::Integer(
             digits().parse().expect("integer syntax accepted by BigInt"),
         )),
         AtomClass::Rational => {
             let digits = digits();
             let (numerator, denominator) = digits.split_once('/').expect("rational has a slash");
-            Ok(ENotationBody::Rational {
+            Ok(ENotation::Rational {
                 numerator: numerator
                     .parse()
                     .expect("numerator syntax accepted by BigInt"),
@@ -557,60 +563,61 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
                     .expect("denominator syntax accepted by BigUint"),
             })
         }
-        AtomClass::Float => Ok(ENotationBody::Float(float_literal_from_text(&text))),
+        AtomClass::Float => Ok(ENotation::Float(float_literal_from_text(&text))),
         AtomClass::LeadingDot => {
             input.error_at(start, format!("identifier `{text}` cannot start with `.`"))
         }
         AtomClass::UnknownHashSyntax => {
             input.error_at(start, format!("unknown `#` syntax `{text}`"))
         }
-        AtomClass::Identifier => Ok(ENotationBody::Identifier(text)),
+        AtomClass::Identifier => Ok(ENotation::Identifier(text)),
     }
 }
 
-fn list<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotationBody> {
+fn list<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotation> {
     move |input: &mut Input<Source>| {
         let elements = match delimiter {
             Delimiter::Parenthesis => delimited("(", repeat_until(')', notation), ")")(input)?,
             Delimiter::Bracket => delimited("[", repeat_until(']', notation), "]")(input)?,
         };
-        Ok(ENotationBody::List {
+        Ok(ENotation::List {
             delimiter,
             elements,
         })
     }
 }
 
-fn vector<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotationBody> {
+fn vector<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotation> {
     move |input: &mut Input<Source>| {
         let elements = match delimiter {
             Delimiter::Parenthesis => delimited("#(", repeat_until(')', notation), ")")(input)?,
             Delimiter::Bracket => delimited("#[", repeat_until(']', notation), "]")(input)?,
         };
-        Ok(ENotationBody::Vector {
+        Ok(ENotation::Vector {
             delimiter,
             elements,
         })
     }
 }
 
-fn set<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn set<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     let elements = delimited("#{", repeat_until('}', notation), "}")(input)?;
-    Ok(ENotationBody::Set { elements })
+    Ok(ENotation::Set { elements })
 }
 
-fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
     let entries = delimited("{", separated_until(',', '}', object_entry), "}")(input)?;
-    Ok(ENotationBody::Object { entries })
+    Ok(ENotation::Object { entries })
 }
 
 fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ObjectEntry> {
-    let (key_span, key) = spanned(object_key)(input)?;
+    let key = spanned(object_key)(input)?;
     skip_trivia(input)?;
     let found = input.peek();
     if found != Some(':') {
         return input.error(format!(
-            "expected `:` after object key `{key}`, found {}",
+            "expected `:` after object key `{}`, found {}",
+            key.value,
             describe(found)
         ));
     }
@@ -618,14 +625,11 @@ fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResu
     skip_trivia(input)?;
     if let found @ (None | Some('}')) = input.peek() {
         return input.error(format!(
-            "expected a value for object key `{key}`, found {}",
+            "expected a value for object key `{}`, found {}",
+            key.value,
             describe(found)
         ));
     }
     let value = notation(input)?;
-    Ok(ObjectEntry {
-        key_span,
-        key,
-        value,
-    })
+    Ok(ObjectEntry { key, value })
 }

@@ -1,17 +1,17 @@
 use crate::{
-    ColumnUnit, DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, LineIndex,
-    QuoteKind, Value, parse_notation, parse_notations,
+    ColumnUnit, DecimalLiteral, Delimiter, ENotation, FloatLiteral, LineIndex, QuoteKind, Spanned,
+    Value, parse_notation, parse_notations,
 };
 
 use insta::*;
 use num_bigint::{BigInt, BigUint};
 
-fn notation(input: &str) -> ENotation {
+fn notation(input: &str) -> Spanned<ENotation> {
     parse_notation(input).unwrap()
 }
 
-fn body(input: &str) -> ENotationBody {
-    notation(input).body
+fn unspanned(input: &str) -> ENotation {
+    notation(input).value
 }
 
 fn all(input: &str) -> String {
@@ -33,7 +33,7 @@ fn value(input: &str) -> Value {
 fn parse_boolean() {
     assert_snapshot!(notation("#t"), @"#t");
     assert_snapshot!(notation("#f"), @"#f");
-    assert!(matches!(body("#t"), ENotationBody::Boolean(true)));
+    assert!(matches!(unspanned("#t"), ENotation::Boolean(true)));
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn parse_integer() {
         @"-123456789012345678901234567890"
     );
     assert!(
-        matches!(body("+18446744073709551616"), ENotationBody::Integer(integer) if integer == BigInt::from(u64::MAX) + 1)
+        matches!(unspanned("+18446744073709551616"), ENotation::Integer(integer) if integer == BigInt::from(u64::MAX) + 1)
     );
 }
 
@@ -65,8 +65,8 @@ fn parse_rational() {
         @"-100000000000000000000/300000000000000000000"
     );
     assert!(matches!(
-        body("-3/4"),
-        ENotationBody::Rational { numerator, denominator }
+        unspanned("-3/4"),
+        ENotation::Rational { numerator, denominator }
             if numerator == BigInt::from(-3) && denominator == BigUint::from(4u8)
     ));
 }
@@ -81,7 +81,7 @@ fn parse_float() {
     for source in ["1.0", "-0.0", "0.000001", "100000000000000000000.0", "1.5"] {
         let printed = notation(source).to_string();
         assert!(
-            matches!(body(&printed), ENotationBody::Float(_)),
+            matches!(unspanned(&printed), ENotation::Float(_)),
             "`{source}` printed as `{printed}` does not read back as a float"
         );
     }
@@ -93,8 +93,8 @@ fn parse_float_without_losing_precision() {
     assert_snapshot!(notation("1.50"), @"1.50");
     assert_snapshot!(notation("1_000.000_1"), @"1000.0001");
     assert!(matches!(
-        body("-12.340"),
-        ENotationBody::Float(FloatLiteral::Finite(DecimalLiteral { negative: true, digits, digits_after_point: 3 }))
+        unspanned("-12.340"),
+        ENotation::Float(FloatLiteral::Finite(DecimalLiteral { negative: true, digits, digits_after_point: 3 }))
             if digits == BigUint::from(12340u32)
     ));
     assert_eq!(value("0.1").to_f64(), Some(0.1));
@@ -107,11 +107,11 @@ fn parse_special_float() {
     assert_snapshot!(notation("+nan.0"), @"+nan.0");
     assert_snapshot!(notation("-nan.0"), @"+nan.0");
     assert!(matches!(
-        body("-inf.0"),
-        ENotationBody::Float(FloatLiteral::NegativeInfinity)
+        unspanned("-inf.0"),
+        ENotation::Float(FloatLiteral::NegativeInfinity)
     ));
-    assert!(matches!(body("inf"), ENotationBody::Identifier(_)));
-    assert!(matches!(body("+inf"), ENotationBody::Identifier(_)));
+    assert!(matches!(unspanned("inf"), ENotation::Identifier(_)));
+    assert!(matches!(unspanned("+inf"), ENotation::Identifier(_)));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn parse_quoted_identifier() {
     assert_snapshot!(notation("|one, two|"), @"|one, two|");
     assert_snapshot!(notation("|abc|"), @"abc");
     assert_snapshot!(notation("|+inf.0|"), @"|+inf.0|");
-    assert!(matches!(body("|6|"), ENotationBody::Identifier(name) if name == "6"));
+    assert!(matches!(unspanned("|6|"), ENotation::Identifier(name) if name == "6"));
 }
 
 #[test]
@@ -179,8 +179,10 @@ fn invalid_identifier() {
     assert!(parse_notation(".abc").is_err());
     assert!(parse_notation("#abc").is_err());
     assert!(parse_notation("`").is_err());
-    assert!(matches!(body("789"), ENotationBody::Integer(integer) if integer == BigInt::from(789)));
-    assert!(matches!(body("5a"), ENotationBody::Identifier(name) if name == "5a"));
+    assert!(
+        matches!(unspanned("789"), ENotation::Integer(integer) if integer == BigInt::from(789))
+    );
+    assert!(matches!(unspanned("5a"), ENotation::Identifier(name) if name == "5a"));
 }
 
 #[test]
@@ -191,12 +193,12 @@ fn parse_string() {
     assert_snapshot!(notation(r#""世界 😇""#), @r#""世界 😇""#);
     assert_snapshot!(notation(r#""a\"b\\c\nd\te""#), @r#""a\"b\\c\nd\te""#);
     assert!(
-        matches!(body(r#""a\"b\\c\nd""#), ENotationBody::String(value) if value == "a\"b\\c\nd")
+        matches!(unspanned(r#""a\"b\\c\nd""#), ENotation::String(value) if value == "a\"b\\c\nd")
     );
     assert!(
-        matches!(body("\"multi\nline\""), ENotationBody::String(value) if value == "multi\nline")
+        matches!(unspanned("\"multi\nline\""), ENotation::String(value) if value == "multi\nline")
     );
-    assert!(matches!(body(r#""'quoted'""#), ENotationBody::String(value) if value == "'quoted'"));
+    assert!(matches!(unspanned(r#""'quoted'""#), ENotation::String(value) if value == "'quoted'"));
 }
 
 #[test]
@@ -215,8 +217,8 @@ fn parse_list() {
     assert_snapshot!(notation("(1 [2 3])"), @"(1 [2 3])");
     assert_snapshot!(notation("()"), @"()");
     assert!(matches!(
-        body("[1]"),
-        ENotationBody::List {
+        unspanned("[1]"),
+        ENotation::List {
             delimiter: Delimiter::Bracket,
             ..
         }
@@ -298,8 +300,8 @@ fn parse_quoting() {
     assert_snapshot!(notation("`(1 2 ,a)"), @"`(1 2 ,a)");
     assert_snapshot!(notation("`(1 ,@b)"), @"`(1 ,@b)");
     assert!(matches!(
-        body(",@b"),
-        ENotationBody::Quoted {
+        unspanned(",@b"),
+        ENotation::Quoted {
             kind: QuoteKind::UnquoteSplicing,
             ..
         }
@@ -316,8 +318,8 @@ fn parse_syntaxing() {
     assert_snapshot!(notation("#`(1 2 #,a)"), @"#`(1 2 #,a)");
     assert_snapshot!(notation("#`(1 2 #,@l 3)"), @"#`(1 2 #,@l 3)");
     assert!(matches!(
-        body("#,@l"),
-        ENotationBody::Quoted {
+        unspanned("#,@l"),
+        ENotation::Quoted {
             kind: QuoteKind::UnsyntaxSplicing,
             ..
         }
@@ -385,12 +387,12 @@ fn span_tracks_line_and_column() {
 #[test]
 fn nested_span_source_text_uses_byte_offsets() {
     let source = "(世界 [λ \"😇\"])";
-    let ENotationBody::List { elements, .. } = body(source) else {
+    let ENotation::List { elements, .. } = unspanned(source) else {
         panic!("expected list");
     };
-    let ENotationBody::List {
+    let ENotation::List {
         elements: inner, ..
-    } = &elements[1].body
+    } = &elements[1].value
     else {
         panic!("expected inner list");
     };
@@ -461,7 +463,7 @@ mod streaming {
     use std::io::{self, BufRead, Read};
     use std::rc::Rc;
 
-    use crate::{ColumnUnit, ENotation, NotationStream, StreamError};
+    use crate::{ColumnUnit, ENotation, NotationStream, Spanned, StreamError};
 
     enum Chunk {
         Bytes(&'static [u8]),
@@ -516,7 +518,7 @@ mod streaming {
         }
     }
 
-    fn printed(results: Vec<Result<ENotation, StreamError>>) -> Vec<String> {
+    fn printed(results: Vec<Result<Spanned<ENotation>, StreamError>>) -> Vec<String> {
         results
             .into_iter()
             .map(|result| match result {
@@ -560,7 +562,7 @@ mod streaming {
     fn stream_spans_continue_across_notations() {
         let source = "(a)\n  b";
         let mut stream = NotationStream::new(source.as_bytes());
-        let notations: Vec<ENotation> = stream.by_ref().map(Result::unwrap).collect();
+        let notations: Vec<Spanned<ENotation>> = stream.by_ref().map(Result::unwrap).collect();
         let span = notations[1].span;
         let start = stream
             .line_index()
@@ -644,7 +646,7 @@ mod binary_encoding {
     use insta::assert_snapshot;
 
     use crate::{
-        BinaryDecodeErrorKind, ENotation, Value, ValueStream, decode_value, decode_values,
+        BinaryDecodeErrorKind, Spanned, Value, ValueStream, decode_value, decode_values,
         encode_value, encode_values, parse_notations, read_value,
     };
 
@@ -658,7 +660,7 @@ mod binary_encoding {
         parse_notations(source)
             .unwrap()
             .iter()
-            .map(ENotation::to_value)
+            .map(Spanned::to_value)
             .collect::<Result<_, _>>()
             .unwrap()
     }
@@ -759,8 +761,8 @@ mod binary_encoding {
         assert_eq!(value("-4/2"), value("-2"));
         assert_eq!(value("#{3 1 3}"), value("#{1 3}"));
         assert_eq!(value("[a]"), value("(a)"));
-        let float_literal = |source: &str| match super::body(source) {
-            crate::ENotationBody::Float(literal) => literal,
+        let float_literal = |source: &str| match super::unspanned(source) {
+            crate::ENotation::Float(literal) => literal,
             _ => panic!("expected float"),
         };
         assert_ne!(

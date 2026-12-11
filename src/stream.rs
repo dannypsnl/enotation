@@ -1,9 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, BufRead};
 
-use crate::ENotation;
 use crate::line_index::LineIndex;
 use crate::parser::{Input, ParseError, notation, skip_trivia};
+use crate::syntax::{ENotation, Spanned};
 
 #[derive(Debug)]
 pub enum StreamError {
@@ -129,7 +129,7 @@ impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
         self.input.line_index()
     }
 
-    fn next_notation(&mut self) -> Result<Option<ENotation>, ParseError> {
+    fn next_notation(&mut self) -> Result<Option<Spanned<ENotation>>, ParseError> {
         skip_trivia(&mut self.input)?;
         if self.input.peek().is_none() {
             return Ok(None);
@@ -139,7 +139,7 @@ impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
 }
 
 impl<Source: Iterator<Item = io::Result<char>>> Iterator for NotationStream<Source> {
-    type Item = Result<ENotation, StreamError>;
+    type Item = Result<Spanned<ENotation>, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.finished {

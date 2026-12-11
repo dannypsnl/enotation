@@ -5,13 +5,13 @@ use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
-pub struct ENotation {
+pub struct Spanned<T> {
     pub span: Span,
-    pub body: ENotationBody,
+    pub value: T,
 }
 
 #[derive(Debug, Clone)]
-pub enum ENotationBody {
+pub enum ENotation {
     Boolean(bool),
     Character(char),
     Integer(BigInt),
@@ -24,21 +24,21 @@ pub enum ENotationBody {
     Identifier(String),
     List {
         delimiter: Delimiter,
-        elements: Vec<ENotation>,
+        elements: Vec<Spanned<ENotation>>,
     },
     Vector {
         delimiter: Delimiter,
-        elements: Vec<ENotation>,
+        elements: Vec<Spanned<ENotation>>,
     },
     Set {
-        elements: Vec<ENotation>,
+        elements: Vec<Spanned<ENotation>>,
     },
     Object {
         entries: Vec<ObjectEntry>,
     },
     Quoted {
         kind: QuoteKind,
-        notation: Box<ENotation>,
+        notation: Box<Spanned<ENotation>>,
     },
 }
 
@@ -65,9 +65,8 @@ pub enum Delimiter {
 
 #[derive(Debug, Clone)]
 pub struct ObjectEntry {
-    pub key_span: Span,
-    pub key: String,
-    pub value: ENotation,
+    pub key: Spanned<String>,
+    pub value: Spanned<ENotation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,34 +215,34 @@ impl Display for FloatLiteral {
     }
 }
 
-impl Display for ENotation {
+impl<T: Display> Display for Spanned<T> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write!(formatter, "{}", self.body)
+        write!(formatter, "{}", self.value)
     }
 }
 
 impl Display for ObjectEntry {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write_identifier(formatter, &self.key)?;
+        write_identifier(formatter, &self.key.value)?;
         write!(formatter, " : {}", self.value)
     }
 }
 
-impl Display for ENotationBody {
+impl Display for ENotation {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
         match self {
-            ENotationBody::Boolean(true) => write!(formatter, "#t"),
-            ENotationBody::Boolean(false) => write!(formatter, "#f"),
-            ENotationBody::Character(character) => write_character(formatter, *character),
-            ENotationBody::Integer(integer) => write!(formatter, "{integer}"),
-            ENotationBody::Rational {
+            ENotation::Boolean(true) => write!(formatter, "#t"),
+            ENotation::Boolean(false) => write!(formatter, "#f"),
+            ENotation::Character(character) => write_character(formatter, *character),
+            ENotation::Integer(integer) => write!(formatter, "{integer}"),
+            ENotation::Rational {
                 numerator,
                 denominator,
             } => write!(formatter, "{numerator}/{denominator}"),
-            ENotationBody::Float(float) => write!(formatter, "{float}"),
-            ENotationBody::String(string) => write_string(formatter, string),
-            ENotationBody::Identifier(name) => write_identifier(formatter, name),
-            ENotationBody::List {
+            ENotation::Float(float) => write!(formatter, "{float}"),
+            ENotation::String(string) => write_string(formatter, string),
+            ENotation::Identifier(name) => write_identifier(formatter, name),
+            ENotation::List {
                 delimiter,
                 elements,
             } => {
@@ -251,7 +250,7 @@ impl Display for ENotationBody {
                 write_separated(formatter, elements, " ")?;
                 write!(formatter, "{}", delimiter.close())
             }
-            ENotationBody::Vector {
+            ENotation::Vector {
                 delimiter,
                 elements,
             } => {
@@ -259,17 +258,17 @@ impl Display for ENotationBody {
                 write_separated(formatter, elements, " ")?;
                 write!(formatter, "{}", delimiter.close())
             }
-            ENotationBody::Set { elements } => {
+            ENotation::Set { elements } => {
                 write!(formatter, "#{{")?;
                 write_separated(formatter, elements, " ")?;
                 write!(formatter, "}}")
             }
-            ENotationBody::Object { entries } => {
+            ENotation::Object { entries } => {
                 write!(formatter, "{{")?;
                 write_separated(formatter, entries, ", ")?;
                 write!(formatter, "}}")
             }
-            ENotationBody::Quoted { kind, notation } => {
+            ENotation::Quoted { kind, notation } => {
                 write!(formatter, "{}{notation}", kind.prefix())
             }
         }
