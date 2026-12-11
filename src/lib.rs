@@ -12,7 +12,7 @@ use quoting::Quoting;
 use serde::{Deserialize, Serialize};
 use syntaxing::Syntaxing;
 
-pub use parser::{parse_file, parse_notation, ParseError};
+pub use parser::{ParseError, parse_file, parse_notation};
 
 #[cfg(test)]
 mod tests;

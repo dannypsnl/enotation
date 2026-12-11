@@ -1,7 +1,7 @@
 [package]
 name = "enotation"
 version = "0.3.0"
-edition = "2021"
+edition = "2024"
 license-file = "LICENSE"
 description = "Extended s-notation"
 homepage = "https://github.com/dannypsnl/enotation"

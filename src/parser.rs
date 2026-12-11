@@ -1,10 +1,10 @@
 use std::fmt::Display;
 
+use crate::container::Container;
 use crate::container::list::{BList, List, PList};
 use crate::container::object::{Object, ObjectPair};
 use crate::container::set::Set;
 use crate::container::vector::{BVector, PVector, Vector};
-use crate::container::Container;
 use crate::literal::{Boolean, Char, Float, Identifier, Integer, Literal, Rational, String_};
 use crate::quoting::{QuasiQuote, Quote, Quoting, Unquote, UnquoteSplicing};
 use crate::syntaxing::{QuasiSyntax, Syntax, Syntaxing, Unsyntax, UnsyntaxSplicing};

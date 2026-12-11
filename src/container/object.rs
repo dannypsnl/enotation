@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use crate::{literal::Identifier, ENotation, SetDebugFileName};
+use crate::{ENotation, SetDebugFileName, literal::Identifier};
 
 #[derive(Debug, Clone)]
 pub struct ObjectPair {

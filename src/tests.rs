@@ -1,4 +1,4 @@
-use crate::{parse_file, parse_notation, EFile, ENotation};
+use crate::{EFile, ENotation, parse_file, parse_notation};
 
 use insta::*;
 
