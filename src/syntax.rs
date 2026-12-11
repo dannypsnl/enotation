@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct ENotation {
-    pub span: DiagnosticSpan,
+    pub span: Span,
     pub body: ENotationBody,
 }
 
@@ -65,6 +65,7 @@ pub enum Delimiter {
 
 #[derive(Debug, Clone)]
 pub struct ObjectEntry {
+    pub key_span: Span,
     pub key: String,
     pub value: ENotation,
 }
@@ -81,15 +82,10 @@ pub enum QuoteKind {
     UnsyntaxSplicing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct DiagnosticSpan {
-    pub start_line: usize,
-    pub start_column: usize,
-    pub start_offset: usize,
-
-    pub end_line: usize,
-    pub end_column: usize,
-    pub end_offset: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
 }
 
 impl Delimiter {
@@ -123,9 +119,9 @@ impl QuoteKind {
     }
 }
 
-impl DiagnosticSpan {
+impl Span {
     pub fn byte_range(&self) -> Range<usize> {
-        self.start_offset..self.end_offset
+        self.start..self.end
     }
 
     pub fn source_text<'source>(&self, source: &'source str) -> &'source str {

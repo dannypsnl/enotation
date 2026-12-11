@@ -1,6 +1,6 @@
 use crate::{
-    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, QuoteKind, Value,
-    parse_notation, parse_notations,
+    ColumnUnit, DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, LineIndex,
+    QuoteKind, Value, parse_notation, parse_notations,
 };
 
 use insta::*;
@@ -372,11 +372,12 @@ fn parse_strings_in_notation() {
 fn span_tracks_line_and_column() {
     let source = "\n  (a\n   \"b\")";
     let span = parse_notations(source).unwrap()[0].span;
-    assert_eq!(
-        (span.start_line, span.start_column, span.start_offset),
-        (2, 3, 3)
-    );
-    assert_eq!((span.end_line, span.end_column), (3, 8));
+    let lines = LineIndex::new(source);
+    let start = lines.position(span.start, ColumnUnit::UnicodeScalar);
+    let end = lines.position(span.end, ColumnUnit::UnicodeScalar);
+    assert_eq!((start.line_index, start.column_index), (1, 2));
+    assert_eq!((start.line_number(), start.column_number()), (2, 3));
+    assert_eq!((end.line_number(), end.column_number()), (3, 8));
     assert_eq!(span.byte_range(), 3..13);
     assert_eq!(span.source_text(source), "(a\n   \"b\")");
 }
@@ -396,13 +397,60 @@ fn nested_span_source_text_uses_byte_offsets() {
     assert_eq!(elements[0].span.source_text(source), "世界");
     assert_eq!(elements[1].span.source_text(source), "[λ \"😇\"]");
     assert_eq!(inner[1].span.source_text(source), "\"😇\"");
-    assert_eq!(inner[1].span.start_column, 8);
+    let lines = LineIndex::new(source);
+    let columns = |offset, unit| lines.position(offset, unit).column_index;
+    let emoji_string = inner[1].span;
+    assert_eq!(columns(emoji_string.start, ColumnUnit::Utf8Byte), 12);
+    assert_eq!(columns(emoji_string.start, ColumnUnit::Utf16CodeUnit), 7);
+    assert_eq!(columns(emoji_string.start, ColumnUnit::UnicodeScalar), 7);
+    assert_eq!(columns(emoji_string.end, ColumnUnit::Utf8Byte), 18);
+    assert_eq!(columns(emoji_string.end, ColumnUnit::Utf16CodeUnit), 11);
+    assert_eq!(columns(emoji_string.end, ColumnUnit::UnicodeScalar), 10);
+}
+
+#[test]
+fn line_index_follows_lsp_line_endings() {
+    let source = "a\r\nb\rc\nd";
+    let lines = LineIndex::new(source);
+    assert_eq!(lines.line_count(), 4);
+    let position = |offset| {
+        let position = lines.position(offset, ColumnUnit::Utf8Byte);
+        (position.line_index, position.column_index)
+    };
+    assert_eq!(position(1), (0, 1));
+    assert_eq!(position(2), (0, 2));
+    assert_eq!(position(3), (1, 0));
+    assert_eq!(position(5), (2, 0));
+    assert_eq!(position(7), (3, 0));
+    assert_eq!(position(source.len()), (3, 1));
+}
+
+#[test]
+fn line_index_counts_columns_from_the_line_start() {
+    let source = "😇\nab";
+    let lines = LineIndex::new(source);
+    for unit in [
+        ColumnUnit::Utf8Byte,
+        ColumnUnit::Utf16CodeUnit,
+        ColumnUnit::UnicodeScalar,
+    ] {
+        let position = lines.position(source.find('b').unwrap(), unit);
+        assert_eq!((position.line_index, position.column_index), (1, 1));
+    }
 }
 
 #[test]
 fn report_error_position() {
     let error = parse_notations("(1 2\n  \"oops").unwrap_err();
-    assert_eq!((error.line, error.column), (2, 8));
+    assert_eq!(error.offset, 12);
+    assert_eq!(
+        (
+            error.character_position.line_number(),
+            error.character_position.column_number()
+        ),
+        (2, 8)
+    );
+    assert_eq!(error.to_string(), "2:8: unterminated string");
     assert!(parse_notations("(1 2").is_err());
     assert!(parse_notations(")").is_err());
 }
@@ -413,7 +461,7 @@ mod streaming {
     use std::io::{self, BufRead, Read};
     use std::rc::Rc;
 
-    use crate::{ENotation, NotationStream, StreamError};
+    use crate::{ColumnUnit, ENotation, NotationStream, StreamError};
 
     enum Chunk {
         Bytes(&'static [u8]),
@@ -511,13 +559,15 @@ mod streaming {
     #[test]
     fn stream_spans_continue_across_notations() {
         let source = "(a)\n  b";
-        let notations: Vec<ENotation> = NotationStream::new(source.as_bytes())
-            .map(Result::unwrap)
-            .collect();
+        let mut stream = NotationStream::new(source.as_bytes());
+        let notations: Vec<ENotation> = stream.by_ref().map(Result::unwrap).collect();
         let span = notations[1].span;
+        let start = stream
+            .line_index()
+            .position(span.start, ColumnUnit::Utf16CodeUnit);
         assert_eq!(
-            (span.start_line, span.start_column, span.start_offset),
-            (2, 3, 6)
+            (start.line_index, start.column_index, span.start),
+            (1, 2, 6)
         );
         assert_eq!(span.source_text(source), "b");
     }
@@ -550,7 +600,8 @@ mod streaming {
         let Some(Err(StreamError::Parse(error))) = stream.next() else {
             panic!("expected a parse error");
         };
-        assert_eq!((error.line, error.column), (2, 5));
+        let position = error.character_position;
+        assert_eq!((position.line_number(), position.column_number()), (2, 5));
         assert!(stream.next().is_none());
     }
 }
@@ -702,7 +753,11 @@ mod binary_encoding {
                 key: "a".to_string()
             }
         );
-        assert_eq!(error.span.source_text(source), "3");
+        assert_eq!(error.span.byte_range(), 15..16);
+        assert_eq!(
+            error.to_string(),
+            "bytes 15..16: object has duplicate key `a`"
+        );
     }
 
     #[test]

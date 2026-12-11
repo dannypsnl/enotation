@@ -2,6 +2,7 @@ use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, BufRead};
 
 use crate::ENotation;
+use crate::line_index::LineIndex;
 use crate::parser::{Input, ParseError, notation, skip_trivia};
 
 #[derive(Debug)]
@@ -104,6 +105,10 @@ impl<Reader: BufRead> NotationStream<Reader> {
             }),
             finished: false,
         }
+    }
+
+    pub fn line_index(&self) -> &LineIndex {
+        self.input.line_index()
     }
 
     fn next_notation(&mut self) -> Result<Option<ENotation>, ParseError> {

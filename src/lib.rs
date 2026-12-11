@@ -1,4 +1,5 @@
 pub mod binary;
+pub mod line_index;
 pub mod parser;
 pub mod stream;
 pub mod syntax;
@@ -8,11 +9,11 @@ pub use binary::{
     BinaryDecodeError, BinaryDecodeErrorKind, decode_value, decode_values, encode_value,
     encode_values, read_value, write_value,
 };
+pub use line_index::{ColumnUnit, LineIndex, SourcePosition};
 pub use parser::{ParseError, parse_notation, parse_notations};
 pub use stream::{NotationStream, StreamError};
 pub use syntax::{
-    DecimalLiteral, Delimiter, DiagnosticSpan, ENotation, ENotationBody, FloatLiteral, ObjectEntry,
-    QuoteKind,
+    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, ObjectEntry, QuoteKind, Span,
 };
 pub use value::{Decimal, Rational, Value, ValueError, ValueErrorKind};
 

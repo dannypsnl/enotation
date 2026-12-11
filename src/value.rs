@@ -5,8 +5,8 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::parser::decimal_literal_from_text;
 use crate::syntax::{
-    DecimalLiteral, DiagnosticSpan, ENotation, ENotationBody, FloatLiteral, QuoteKind,
-    write_character, write_decimal, write_identifier, write_separated, write_string,
+    DecimalLiteral, ENotation, ENotationBody, FloatLiteral, QuoteKind, Span, write_character,
+    write_decimal, write_identifier, write_separated, write_string,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,7 +43,7 @@ pub struct Decimal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueError {
-    pub span: DiagnosticSpan,
+    pub span: Span,
     pub kind: ValueErrorKind,
 }
 
@@ -55,11 +55,7 @@ pub enum ValueErrorKind {
 
 impl Display for ValueError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write!(
-            formatter,
-            "{}:{}: ",
-            self.span.start_line, self.span.start_column
-        )?;
+        write!(formatter, "bytes {}..{}: ", self.span.start, self.span.end)?;
         match &self.kind {
             ValueErrorKind::ZeroDenominator => {
                 write!(formatter, "rational with zero denominator has no value")
@@ -223,7 +219,7 @@ impl ENotation {
                 for entry in entries {
                     if object.contains_key(&entry.key) {
                         return Err(ValueError {
-                            span: entry.value.span,
+                            span: entry.key_span,
                             kind: ValueErrorKind::DuplicateObjectKey {
                                 key: entry.key.clone(),
                             },

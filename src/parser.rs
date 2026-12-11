@@ -2,22 +2,27 @@ use std::collections::VecDeque;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::str::Chars;
 
+use crate::line_index::{ColumnUnit, LineIndex, SourcePosition};
 use crate::syntax::{
-    DecimalLiteral, Delimiter, DiagnosticSpan, ENotation, ENotationBody, FloatLiteral, ObjectEntry,
-    QuoteKind,
+    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, ObjectEntry, QuoteKind, Span,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
     pub message: String,
     pub offset: usize,
-    pub line: usize,
-    pub column: usize,
+    pub character_position: SourcePosition,
 }
 
 impl Display for ParseError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        write!(formatter, "{}:{}: {}", self.line, self.column, self.message)
+        write!(
+            formatter,
+            "{}:{}: {}",
+            self.character_position.line_number(),
+            self.character_position.column_number(),
+            self.message
+        )
     }
 }
 
@@ -31,25 +36,13 @@ impl<Source: Iterator<Item = char>> CharacterSource for Source {}
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Position {
     offset: usize,
-    line: usize,
-    column: usize,
-}
-
-impl Position {
-    fn error<T>(&self, message: impl Into<String>) -> ParseResult<T> {
-        Err(ParseError {
-            message: message.into(),
-            offset: self.offset,
-            line: self.line,
-            column: self.column,
-        })
-    }
 }
 
 pub(crate) struct Input<Source> {
     source: Source,
     lookahead: VecDeque<char>,
     position: Position,
+    line_index: LineIndex,
 }
 
 impl<Source: CharacterSource> Input<Source> {
@@ -57,12 +50,13 @@ impl<Source: CharacterSource> Input<Source> {
         Self {
             source,
             lookahead: VecDeque::new(),
-            position: Position {
-                offset: 0,
-                line: 1,
-                column: 1,
-            },
+            position: Position { offset: 0 },
+            line_index: LineIndex::default(),
         }
+    }
+
+    pub(crate) fn line_index(&self) -> &LineIndex {
+        &self.line_index
     }
 
     pub(crate) fn source(&mut self) -> &mut Source {
@@ -84,13 +78,8 @@ impl<Source: CharacterSource> Input<Source> {
     fn advance(&mut self) -> Option<char> {
         let character = self.peek()?;
         self.lookahead.pop_front();
+        self.line_index.record(self.position.offset, character);
         self.position.offset += character.len_utf8();
-        if character == '\n' {
-            self.position.line += 1;
-            self.position.column = 1;
-        } else {
-            self.position.column += 1;
-        }
         Some(character)
     }
 
@@ -114,17 +103,23 @@ impl<Source: CharacterSource> Input<Source> {
     }
 
     fn error<T>(&self, message: impl Into<String>) -> ParseResult<T> {
-        self.position.error(message)
+        self.error_at(self.position, message)
     }
 
-    fn span_since(&self, start: Position) -> DiagnosticSpan {
-        DiagnosticSpan {
-            start_line: start.line,
-            start_column: start.column,
-            start_offset: start.offset,
-            end_line: self.position.line,
-            end_column: self.position.column,
-            end_offset: self.position.offset,
+    fn error_at<T>(&self, position: Position, message: impl Into<String>) -> ParseResult<T> {
+        Err(ParseError {
+            message: message.into(),
+            offset: position.offset,
+            character_position: self
+                .line_index
+                .position(position.offset, ColumnUnit::UnicodeScalar),
+        })
+    }
+
+    fn span_since(&self, start: Position) -> Span {
+        Span {
+            start: start.offset,
+            end: self.position.offset,
         }
     }
 }
@@ -148,7 +143,7 @@ fn expect_text<Source: CharacterSource>(expected: &'static str) -> impl Parser<S
 
 fn spanned<Source: CharacterSource, T>(
     parser: impl Parser<Source, T>,
-) -> impl Parser<Source, (DiagnosticSpan, T)> {
+) -> impl Parser<Source, (Span, T)> {
     move |input: &mut Input<Source>| {
         let start = input.position();
         let value = parser(input)?;
@@ -362,10 +357,10 @@ fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<EN
     let value = match input.advance() {
         Some('t') => true,
         Some('f') => false,
-        _ => return start.error("expected `#t` or `#f`"),
+        _ => return input.error_at(start, "expected `#t` or `#f`"),
     };
     if input.peek().is_some_and(is_atom_character) {
-        return start.error("unknown `#` syntax");
+        return input.error_at(start, "unknown `#` syntax");
     }
     Ok(ENotationBody::Boolean(value))
 }
@@ -385,7 +380,7 @@ fn character<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<
         "return" => '\r',
         "space" => ' ',
         "tab" => '\t',
-        name => return start.error(format!("unknown character name `{name}`")),
+        name => return input.error_at(start, format!("unknown character name `{name}`")),
     };
     Ok(ENotationBody::Character(value))
 }
@@ -405,7 +400,9 @@ fn string<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENo
                     Some('t') => '\t',
                     Some('r') => '\r',
                     Some('0') => '\0',
-                    Some(unknown) => return escape.error(format!("unknown escape `\\{unknown}`")),
+                    Some(unknown) => {
+                        return input.error_at(escape, format!("unknown escape `\\{unknown}`"));
+                    }
                     None => return input.error("unterminated string"),
                 });
             }
@@ -435,11 +432,15 @@ fn object_key<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult
         Some('|') => quoted_identifier(input),
         Some(first) if is_atom_character(first) => match atom(input)? {
             ENotationBody::Identifier(name) => Ok(name),
-            number => start.error(format!(
-                "object key must be an identifier, found number `{number}`"
-            )),
+            number => input.error_at(
+                start,
+                format!("object key must be an identifier, found number `{number}`"),
+            ),
         },
-        found => start.error(format!("expected an object key, found {}", describe(found))),
+        found => input.error_at(
+            start,
+            format!("expected an object key, found {}", describe(found)),
+        ),
     }
 }
 
@@ -537,7 +538,7 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
     let start = input.position();
     let text = input.advance_while(is_atom_character);
     if text.is_empty() {
-        return start.error("expected an atom");
+        return input.error_at(start, "expected an atom");
     }
     let digits = || text.replace('_', "");
     match classify_atom(&text) {
@@ -557,8 +558,12 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
             })
         }
         AtomClass::Float => Ok(ENotationBody::Float(float_literal_from_text(&text))),
-        AtomClass::LeadingDot => start.error(format!("identifier `{text}` cannot start with `.`")),
-        AtomClass::UnknownHashSyntax => start.error(format!("unknown `#` syntax `{text}`")),
+        AtomClass::LeadingDot => {
+            input.error_at(start, format!("identifier `{text}` cannot start with `.`"))
+        }
+        AtomClass::UnknownHashSyntax => {
+            input.error_at(start, format!("unknown `#` syntax `{text}`"))
+        }
         AtomClass::Identifier => Ok(ENotationBody::Identifier(text)),
     }
 }
@@ -600,7 +605,7 @@ fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENo
 }
 
 fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ObjectEntry> {
-    let key = object_key(input)?;
+    let (key_span, key) = spanned(object_key)(input)?;
     skip_trivia(input)?;
     let found = input.peek();
     if found != Some(':') {
@@ -618,5 +623,9 @@ fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResu
         ));
     }
     let value = notation(input)?;
-    Ok(ObjectEntry { key, value })
+    Ok(ObjectEntry {
+        key_span,
+        key,
+        value,
+    })
 }
