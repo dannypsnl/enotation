@@ -18,10 +18,10 @@ This project provides an extended s-notation (or s-expression), so called "esn".
 | decimal | `3.14` `-.5` `1.50`, exact to the last digit |
 | special float | `+inf.0` `-inf.0` `+nan.0` |
 | string | `"tab\there"`, escapes `\" \\ \n \t \r \0 \u{1F600}` |
-| identifier | `define` `->` `set!` `#%app` `5a` `\|with spaces\|` |
+| identifier | `define` `->` `set!` `#%app` `5a` `...` `\|with spaces\|` |
 | keyword | `#:mutable` `#:size`, distinct from the identifier `size` |
 
-A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise.
+A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise; a lone `.` is neither, as in Racket.
 
 ### Containers
 

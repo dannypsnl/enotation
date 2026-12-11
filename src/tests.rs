@@ -188,6 +188,9 @@ fn parse_identifier() {
     assert_snapshot!(notation("-"), @"-");
     assert_snapshot!(notation("->"), @"->");
     assert_snapshot!(notation("1."), @"1.");
+    assert_snapshot!(notation("..."), @"...");
+    assert_snapshot!(notation(".abc"), @".abc");
+    assert_snapshot!(notation(".."), @"..");
 }
 
 #[test]
@@ -196,13 +199,14 @@ fn parse_quoted_identifier() {
     assert_snapshot!(notation("|one, two|"), @"|one, two|");
     assert_snapshot!(notation("|abc|"), @"abc");
     assert_snapshot!(notation("|+inf.0|"), @"|+inf.0|");
+    assert_snapshot!(notation("|.|"), @"|.|");
     assert!(matches!(unspanned("|6|"), ENotation::Identifier(name) if name == "6"));
 }
 
 #[test]
 fn invalid_identifier() {
     assert!(parse_notation(".").is_err());
-    assert!(parse_notation(".abc").is_err());
+    assert!(parse_notation("(a . b)").is_err());
     assert!(parse_notation("#abc").is_err());
     assert!(parse_notation("`").is_err());
     assert!(
@@ -362,7 +366,8 @@ fn parse_keyword() {
     let error = |source: &str| parse_notation(source).unwrap_err().to_string();
     assert_snapshot!(error("#: x"), @"1:3: expected a keyword name after `#:`");
     assert_snapshot!(error("#:1"), @"1:3: keyword name `1` is not an identifier");
-    assert_snapshot!(error("#:.a"), @"1:3: keyword name `.a` is not an identifier");
+    assert_snapshot!(notation("#:..."), @"#:...");
+    assert_snapshot!(error("#:."), @"1:3: keyword name `.` is not an identifier");
 }
 
 #[test]

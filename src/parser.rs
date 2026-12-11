@@ -645,7 +645,7 @@ enum AtomClass {
     Rational,
     Float,
     Identifier,
-    LeadingDot,
+    LoneDot,
     UnknownHashSyntax,
 }
 
@@ -655,7 +655,7 @@ fn classify_atom(text: &str) -> AtomClass {
         NumberState::Denominator => AtomClass::Rational,
         NumberState::Fraction => AtomClass::Float,
         _ if is_special_float_literal(text) => AtomClass::Float,
-        _ if text.starts_with('.') => AtomClass::LeadingDot,
+        _ if text == "." => AtomClass::LoneDot,
         _ if text.starts_with('#') && !text.starts_with("#%") => AtomClass::UnknownHashSyntax,
         _ => AtomClass::Identifier,
     }
@@ -685,9 +685,7 @@ pub(crate) fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseR
             })
         }
         AtomClass::Float => Ok(Scalar::Float(float_literal_from_text(&text))),
-        AtomClass::LeadingDot => {
-            input.error_at(start, format!("identifier `{text}` cannot start with `.`"))
-        }
+        AtomClass::LoneDot => input.error_at(start, "illegal use of `.`"),
         AtomClass::UnknownHashSyntax => {
             input.error_at(start, format!("unknown `#` syntax `{text}`"))
         }
