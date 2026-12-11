@@ -512,3 +512,233 @@ mod streaming {
         assert!(stream.next().is_none());
     }
 }
+
+mod binary_encoding {
+    use std::io::Cursor;
+
+    use insta::assert_snapshot;
+
+    use crate::{
+        BinaryDecodeErrorKind, BinaryEncodeError, ENotationBody, decode_file, decode_notation,
+        encode_file, encode_notation, parse_file, parse_notation, read_notation,
+    };
+
+    fn encode(source: &str) -> Vec<u8> {
+        encode_notation(&parse_notation(source).unwrap()).unwrap()
+    }
+
+    fn round_trip(source: &str) -> String {
+        decode_notation(&encode(source)).unwrap().to_string()
+    }
+
+    fn decode_error(bytes: &[u8]) -> (usize, BinaryDecodeErrorKind) {
+        let error = decode_notation(bytes).unwrap_err();
+        (error.offset, error.kind)
+    }
+
+    #[test]
+    fn encodes_exact_bytes() {
+        assert_eq!(encode("#f"), [0x00]);
+        assert_eq!(encode("#t"), [0x01]);
+        assert_eq!(encode("0"), [0x06, 0x01, 0x00]);
+        assert_eq!(encode("-1"), [0x06, 0x01, 0xFF]);
+        assert_eq!(encode("128"), [0x06, 0x02, 0x00, 0x80]);
+        assert_eq!(encode("1/2"), [0x07, 0x01, 0x01, 0x01, 0x02]);
+        assert_eq!(encode("1.50"), [0x08, 0x01, 0x01, 0x0F]);
+        assert_eq!(encode("-0.5"), [0x08, 0x01, 0x01, 0xFB]);
+        assert_eq!(encode("+nan.0"), [0x02]);
+        assert_eq!(encode("#\\λ"), [0x05, 0xBB, 0x07]);
+        assert_eq!(encode("\"é\""), [0x09, 0x02, 0xC3, 0xA9]);
+        assert_eq!(
+            encode("(1 a)"),
+            [0x0B, 0x02, 0x06, 0x01, 0x01, 0x0A, 0x01, 0x61]
+        );
+        assert_eq!(encode("#,@a"), [0x17, 0x0A, 0x01, 0x61]);
+        assert_eq!(
+            encode("{b : #t, a : #f}"),
+            [0x0E, 0x02, 0x01, 0x61, 0x00, 0x01, 0x62, 0x01]
+        );
+    }
+
+    #[test]
+    fn equal_values_encode_identically() {
+        for (left, right) in [
+            ("1.50", "1.5"),
+            ("-0.0", "0.0"),
+            ("0.000", "0.0"),
+            ("10/20", "1/2"),
+            ("-4/2", "-2"),
+            ("0/7", "0"),
+            ("[a [b]]", "(a (b))"),
+            ("#[1]", "#(1)"),
+            ("|abc|", "abc"),
+            ("#{3 1 2 1}", "#{1 2 3}"),
+            ("#{1.5 1.50}", "#{1.5}"),
+            ("{b : 1, a : 2}", "{a : 2, b : 1}"),
+            ("-nan.0", "+nan.0"),
+        ] {
+            assert_eq!(encode(left), encode(right), "`{left}` and `{right}`");
+        }
+    }
+
+    #[test]
+    fn distinct_values_encode_differently() {
+        for (left, right) in [
+            ("1.0", "1"),
+            ("a", "\"a\""),
+            ("'x", "(quote x)"),
+            ("#(1)", "(1)"),
+            ("#{1}", "(1)"),
+            ("#\\a", "\"a\""),
+            ("+inf.0", "-inf.0"),
+        ] {
+            assert_ne!(encode(left), encode(right), "`{left}` and `{right}`");
+        }
+    }
+
+    #[test]
+    fn decodes_back_to_canonical_text() {
+        assert_snapshot!(
+            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| 123456789012345678901234567890)"#),
+            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| 123456789012345678901234567890)"#
+        );
+    }
+
+    #[test]
+    fn decoded_values_reencode_identically() {
+        let source = r#"(define x {k : #{1/3 "z" #\a}, j : '(1.25 -7)}) #t"#;
+        let bytes = encode_file(&parse_file(source).unwrap()).unwrap();
+        let decoded = decode_file(&bytes).unwrap();
+        assert_eq!(decoded.notations.len(), 2);
+        assert_eq!(encode_file(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn decimal_equality_follows_value() {
+        let value = |source: &str| match parse_notation(source).unwrap().body {
+            ENotationBody::Float(float) => float,
+            _ => panic!("expected float"),
+        };
+        assert_eq!(value("1.50"), value("1.5"));
+        assert_eq!(value("-0.0"), value("0.000"));
+        assert_ne!(value("1.5"), value("1.25"));
+        assert_eq!(value("1.50"), crate::Float::from(1.5));
+    }
+
+    #[test]
+    fn encode_rejects_values_without_canonical_form() {
+        let encode_error = |source: &str| encode_notation(&parse_notation(source).unwrap());
+        assert!(matches!(
+            encode_error("1/0"),
+            Err(BinaryEncodeError::ZeroDenominator)
+        ));
+        assert!(matches!(
+            encode_error("{a : 1, b : 2, a : 3}"),
+            Err(BinaryEncodeError::DuplicateObjectKey { key }) if key == "a"
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_non_canonical_bytes() {
+        use BinaryDecodeErrorKind::*;
+        let mut too_deep = [0x0B, 0x01].repeat(200);
+        too_deep.push(0x01);
+        type ExpectedKind = fn(&BinaryDecodeErrorKind) -> bool;
+        let cases: Vec<(&[u8], usize, ExpectedKind)> = vec![
+            (&[0xFF], 0, |kind| matches!(kind, UnknownTag(0xFF))),
+            (&[0x01, 0x01], 1, |kind| matches!(kind, TrailingBytes)),
+            (&[0x09, 0x05, 0x61], 2, |kind| {
+                matches!(kind, UnexpectedEndOfInput)
+            }),
+            (&[0x09, 0x80, 0x00], 1, |kind| {
+                matches!(kind, NonMinimalVarint)
+            }),
+            (
+                &[
+                    0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02,
+                ],
+                1,
+                |kind| matches!(kind, VarintOverflow),
+            ),
+            (&[0x06, 0x00], 1, |kind| matches!(kind, NonMinimalInteger)),
+            (&[0x06, 0x02, 0x00, 0x01], 1, |kind| {
+                matches!(kind, NonMinimalInteger)
+            }),
+            (&[0x06, 0x02, 0xFF, 0xFF], 1, |kind| {
+                matches!(kind, NonMinimalInteger)
+            }),
+            (&[0x07, 0x01, 0x01, 0x01, 0x01], 0, |kind| {
+                matches!(kind, NonCanonicalRational)
+            }),
+            (&[0x07, 0x01, 0x02, 0x01, 0x04], 0, |kind| {
+                matches!(kind, NonCanonicalRational)
+            }),
+            (&[0x08, 0x01, 0x01, 0x0A], 0, |kind| {
+                matches!(kind, NonCanonicalDecimal)
+            }),
+            (&[0x08, 0x01, 0x01, 0x00], 0, |kind| {
+                matches!(kind, NonCanonicalDecimal)
+            }),
+            (&[0x05, 0x80, 0xB0, 0x03], 1, |kind| {
+                matches!(kind, InvalidCharacter)
+            }),
+            (&[0x09, 0x01, 0xFF], 2, |kind| matches!(kind, InvalidUtf8)),
+            (
+                &[0x0D, 0x02, 0x06, 0x01, 0x02, 0x06, 0x01, 0x01],
+                5,
+                |kind| matches!(kind, UnsortedOrDuplicateSetElements),
+            ),
+            (
+                &[0x0D, 0x02, 0x06, 0x01, 0x01, 0x06, 0x01, 0x01],
+                5,
+                |kind| matches!(kind, UnsortedOrDuplicateSetElements),
+            ),
+            (
+                &[0x0E, 0x02, 0x01, 0x62, 0x01, 0x01, 0x61, 0x01],
+                5,
+                |kind| matches!(kind, UnsortedOrDuplicateObjectKeys),
+            ),
+            (&[0x0B, 0xFF, 0x01], 1, |kind| {
+                matches!(kind, UnexpectedEndOfInput)
+            }),
+            (&too_deep, 256, |kind| matches!(kind, NestingTooDeep)),
+        ];
+        for (bytes, expected_offset, expected_kind) in cases {
+            let (offset, kind) = decode_error(bytes);
+            assert!(expected_kind(&kind), "{bytes:02X?} gave {kind:?}");
+            assert_eq!(offset, expected_offset, "{bytes:02X?} gave {kind:?}");
+        }
+    }
+
+    #[test]
+    fn decodes_nesting_up_to_the_limit() {
+        let mut deepest_allowed = [0x0B, 0x01].repeat(128);
+        deepest_allowed.push(0x01);
+        assert!(decode_notation(&deepest_allowed).is_ok());
+        let mut one_deeper = [0x0B, 0x01].repeat(129);
+        one_deeper.push(0x01);
+        assert!(matches!(
+            decode_notation(&one_deeper).unwrap_err().kind,
+            BinaryDecodeErrorKind::NestingTooDeep
+        ));
+    }
+
+    #[test]
+    fn reads_concatenated_notations_from_a_reader() {
+        let bytes = encode_file(&parse_file("1 (a) \"s\"").unwrap()).unwrap();
+        let mut reader = Cursor::new(bytes);
+        let mut printed = Vec::new();
+        while let Some(notation) = read_notation(&mut reader).unwrap() {
+            printed.push(notation.to_string());
+        }
+        assert_eq!(printed, ["1", "(a)", "\"s\""]);
+
+        let mut truncated = Cursor::new(vec![0x0B, 0x02, 0x01]);
+        let error = read_notation(&mut truncated).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            BinaryDecodeErrorKind::UnexpectedEndOfInput
+        ));
+        assert_eq!(error.offset, 3);
+    }
+}

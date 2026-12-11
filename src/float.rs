@@ -10,7 +10,7 @@ pub enum Float {
     NotANumber,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Decimal {
     pub negative: bool,
     pub significand: BigUint,
@@ -34,12 +34,38 @@ impl Decimal {
         }
     }
 
+    pub fn normalized(&self) -> Decimal {
+        let ten = BigUint::from(10u8);
+        let mut significand = self.significand.clone();
+        let mut fraction_digits = self.fraction_digits;
+        while fraction_digits > 0 && &significand % &ten == BigUint::ZERO {
+            significand /= &ten;
+            fraction_digits -= 1;
+        }
+        Decimal {
+            negative: self.negative && significand != BigUint::ZERO,
+            significand,
+            fraction_digits,
+        }
+    }
+
     pub fn to_f64(&self) -> f64 {
         self.to_string()
             .parse()
             .expect("decimal syntax accepted by f64")
     }
 }
+
+impl PartialEq for Decimal {
+    fn eq(&self, other: &Self) -> bool {
+        let this = self.normalized();
+        let other = other.normalized();
+        (this.negative, this.fraction_digits, this.significand)
+            == (other.negative, other.fraction_digits, other.significand)
+    }
+}
+
+impl Eq for Decimal {}
 
 impl Float {
     pub(crate) fn from_literal_text(text: &str) -> Self {

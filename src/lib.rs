@@ -1,3 +1,4 @@
+pub mod binary;
 pub mod float;
 pub mod parser;
 pub mod stream;
@@ -8,6 +9,10 @@ use std::ops::Range;
 use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 
+pub use binary::{
+    BinaryDecodeError, BinaryDecodeErrorKind, BinaryEncodeError, decode_file, decode_notation,
+    encode_file, encode_notation, read_notation, write_notation,
+};
 pub use float::{Decimal, Float};
 pub use parser::{ParseError, parse_file, parse_notation};
 pub use stream::{NotationStream, StreamError};
