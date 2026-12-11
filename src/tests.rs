@@ -362,6 +362,43 @@ fn parse_comment() {
     assert_snapshot!(all("#;1"), @"");
     assert_snapshot!(all("#;(1 2 3) 4"), @"4");
     assert_snapshot!(all("(1 #; 2 3)"), @"(1 3)");
+    assert_snapshot!(all("(#; #; a b c)"), @"(c)");
+    assert_snapshot!(all("#; #; a b c"), @"c");
+    assert_snapshot!(all("'#;x y"), @"'y");
+    assert_snapshot!(all("{a #;b : #;1 2 #;3, #;c d : 4}"), @"{a : 2, d : 4}");
+    assert_snapshot!(all("#;(a #;b) [#;[c] d]"), @"[d]");
+    assert_eq!(
+        parse_notations("{a : #;1}").unwrap_err().to_string(),
+        "1:9: expected a value for object key `a`, found `}`"
+    );
+}
+
+#[test]
+fn parse_nesting_deeper_than_the_call_stack_allows_recursion() {
+    let depth = 5_000;
+    let nest = |open: &str, close: &str| format!("{}1{}", open.repeat(depth), close.repeat(depth));
+    for (open, close) in [
+        ("(", ")"),
+        ("#[", "]"),
+        ("{a : ", "}"),
+        ("'", ""),
+        ("#{", "}"),
+    ] {
+        let mut notation = &notation(&nest(open, close));
+        let mut levels = 0;
+        loop {
+            notation = match &notation.value {
+                ENotation::List { elements, .. }
+                | ENotation::Vector { elements, .. }
+                | ENotation::Set { elements } => &elements[0],
+                ENotation::Object { entries } => &entries[0].value,
+                ENotation::Quoted { notation, .. } => notation,
+                _ => break,
+            };
+            levels += 1;
+        }
+        assert_eq!(levels, depth, "`{open}`");
+    }
 }
 
 #[test]

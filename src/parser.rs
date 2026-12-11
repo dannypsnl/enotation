@@ -154,79 +154,6 @@ fn spanned<Source: CharacterSource, T>(
     }
 }
 
-fn prefixed<Source: CharacterSource, T>(
-    prefix: &'static str,
-    parser: impl Parser<Source, T>,
-) -> impl Parser<Source, T> {
-    let prefix = expect_text(prefix);
-    move |input: &mut Input<Source>| {
-        prefix(input)?;
-        skip_trivia(input)?;
-        parser(input)
-    }
-}
-
-fn repeat_until<Source: CharacterSource, T>(
-    close: char,
-    item: impl Parser<Source, T>,
-) -> impl Parser<Source, Vec<T>> {
-    move |input: &mut Input<Source>| {
-        let mut items = Vec::new();
-        loop {
-            skip_trivia(input)?;
-            match input.peek() {
-                Some(next) if next == close => return Ok(items),
-                None => return input.error(format!("expected `{close}` before end of input")),
-                Some(_) => items.push(item(input)?),
-            }
-        }
-    }
-}
-
-fn separated_until<Source: CharacterSource, T>(
-    separator: char,
-    close: char,
-    item: impl Parser<Source, T>,
-) -> impl Parser<Source, Vec<T>> {
-    move |input: &mut Input<Source>| {
-        let mut items = Vec::new();
-        skip_trivia(input)?;
-        if input.peek() == Some(close) {
-            return Ok(items);
-        }
-        loop {
-            items.push(item(input)?);
-            skip_trivia(input)?;
-            match input.peek() {
-                Some(next) if next == separator => {
-                    input.advance();
-                    skip_trivia(input)?;
-                    if input.peek() == Some(close) {
-                        return Ok(items);
-                    }
-                }
-                Some(next) if next == close => return Ok(items),
-                _ => return input.error(format!("expected `{separator}` or `{close}`")),
-            }
-        }
-    }
-}
-
-fn delimited<Source: CharacterSource, T>(
-    open: &'static str,
-    items: impl Parser<Source, Vec<T>>,
-    close: &'static str,
-) -> impl Parser<Source, Vec<T>> {
-    let open = expect_text(open);
-    let close = expect_text(close);
-    move |input: &mut Input<Source>| {
-        open(input)?;
-        let values = items(input)?;
-        close(input)?;
-        Ok(values)
-    }
-}
-
 fn complete<'source, T>(
     source: &'source str,
     parser: impl Parser<Chars<'source>, T>,
@@ -250,7 +177,10 @@ pub fn parse_notation(source: &str) -> ParseResult<Spanned<ENotation>> {
 }
 
 fn is_delimiter(character: char) -> bool {
-    character.is_whitespace() || "()[]{}\",'`;|\\".contains(character)
+    matches!(
+        character,
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | ',' | '\'' | '`' | ';' | '|' | '\\'
+    ) || character.is_whitespace()
 }
 
 fn is_atom_character(character: char) -> bool {
@@ -263,7 +193,7 @@ pub(crate) fn is_plain_identifier(name: &str) -> bool {
         && matches!(classify_atom(name), AtomClass::Identifier)
 }
 
-pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<()> {
+fn skip_until_datum_comment<Source: CharacterSource>(input: &mut Input<Source>) -> bool {
     loop {
         match input.peek() {
             Some(whitespace) if whitespace.is_whitespace() => {
@@ -273,10 +203,23 @@ pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) ->
             Some('#') if input.peek_nth(1) == Some(';') => {
                 input.advance();
                 input.advance();
-                skip_trivia(input)?;
-                notation(input)?;
+                return true;
             }
-            _ => return Ok(()),
+            _ => return false,
+        }
+    }
+}
+
+pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<()> {
+    let mut pending_datum_comments = 0usize;
+    loop {
+        if skip_until_datum_comment(input) {
+            pending_datum_comments += 1;
+        } else if pending_datum_comments == 0 {
+            return Ok(());
+        } else {
+            notation(input)?;
+            pending_datum_comments -= 1;
         }
     }
 }
@@ -294,39 +237,292 @@ fn notations<Source: CharacterSource>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Sequence {
+    List(Delimiter),
+    Vector(Delimiter),
+    Set,
+}
+
+impl Sequence {
+    fn open(self) -> &'static str {
+        match self {
+            Sequence::List(Delimiter::Parenthesis) => "(",
+            Sequence::List(Delimiter::Bracket) => "[",
+            Sequence::Vector(Delimiter::Parenthesis) => "#(",
+            Sequence::Vector(Delimiter::Bracket) => "#[",
+            Sequence::Set => "#{",
+        }
+    }
+
+    fn close(self) -> char {
+        match self {
+            Sequence::List(delimiter) | Sequence::Vector(delimiter) => delimiter.close(),
+            Sequence::Set => '}',
+        }
+    }
+
+    fn notation(self, elements: Vec<Spanned<ENotation>>) -> ENotation {
+        match self {
+            Sequence::List(delimiter) => ENotation::List {
+                delimiter,
+                elements,
+            },
+            Sequence::Vector(delimiter) => ENotation::Vector {
+                delimiter,
+                elements,
+            },
+            Sequence::Set => ENotation::Set { elements },
+        }
+    }
+}
+
+enum ObjectProgress {
+    ExpectingKey,
+    AfterKey(Spanned<String>),
+    AfterColon(Spanned<String>),
+    AfterEntry,
+}
+
+enum Frame {
+    Sequence {
+        sequence: Sequence,
+        start: Position,
+        elements: Vec<Spanned<ENotation>>,
+    },
+    Object {
+        start: Position,
+        entries: Vec<ObjectEntry>,
+        progress: ObjectProgress,
+    },
+    Quoted {
+        kind: QuoteKind,
+        start: Position,
+    },
+    DatumComment,
+}
+
+enum Step {
+    Begin,
+    Resume,
+    Return(Spanned<ENotation>),
+}
+
 pub(crate) fn notation<Source: CharacterSource>(
     input: &mut Input<Source>,
 ) -> ParseResult<Spanned<ENotation>> {
-    spanned(unspanned_notation)(input)
+    let mut frames = Vec::new();
+    let mut step = Step::Begin;
+    loop {
+        step = match step {
+            Step::Begin => begin(input, &mut frames)?,
+            Step::Resume => resume(input, &mut frames)?,
+            Step::Return(notation) => match frames.last_mut() {
+                None => return Ok(notation),
+                Some(Frame::Quoted { kind, start }) => {
+                    let quoted = Spanned {
+                        span: input.span_since(*start),
+                        value: ENotation::Quoted {
+                            kind: *kind,
+                            notation: Box::new(notation),
+                        },
+                    };
+                    frames.pop();
+                    Step::Return(quoted)
+                }
+                Some(Frame::DatumComment) => {
+                    frames.pop();
+                    Step::Resume
+                }
+                Some(Frame::Sequence { elements, .. }) => {
+                    elements.push(notation);
+                    Step::Resume
+                }
+                Some(Frame::Object {
+                    entries, progress, ..
+                }) => {
+                    let ObjectProgress::AfterColon(key) =
+                        std::mem::replace(progress, ObjectProgress::AfterEntry)
+                    else {
+                        unreachable!("an object receives a notation only after a colon");
+                    };
+                    entries.push(ObjectEntry {
+                        key,
+                        value: notation,
+                    });
+                    Step::Resume
+                }
+            },
+        };
+    }
 }
 
-fn unspanned_notation<Source: CharacterSource>(
+fn leaf<Source: CharacterSource>(
     input: &mut Input<Source>,
-) -> ParseResult<ENotation> {
+    parser: impl Parser<Source, ENotation>,
+) -> ParseResult<Step> {
+    spanned(parser)(input).map(Step::Return)
+}
+
+fn open_sequence<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    frames: &mut Vec<Frame>,
+    sequence: Sequence,
+) -> ParseResult<Step> {
+    let start = input.position();
+    expect_text(sequence.open())(input)?;
+    frames.push(Frame::Sequence {
+        sequence,
+        start,
+        elements: Vec::new(),
+    });
+    Ok(Step::Resume)
+}
+
+fn open_quoted<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    frames: &mut Vec<Frame>,
+) -> ParseResult<Step> {
+    let start = input.position();
+    let Some(kind) = quote_kind(input) else {
+        return input.error("expected a quote prefix");
+    };
+    expect_text(kind.prefix())(input)?;
+    frames.push(Frame::Quoted { kind, start });
+    Ok(Step::Resume)
+}
+
+fn begin<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    frames: &mut Vec<Frame>,
+) -> ParseResult<Step> {
     match input.peek() {
-        Some('(') => list(Delimiter::Parenthesis)(input),
-        Some('[') => list(Delimiter::Bracket)(input),
-        Some('{') => object(input),
-        Some('\'' | '`' | ',') => quoted(input),
-        Some('"') => string(input),
-        Some('|') => quoted_identifier(input).map(ENotation::Identifier),
-        Some('#') => hash_notation(input),
-        Some(start) if is_atom_character(start) => atom(input),
+        Some('(') => open_sequence(input, frames, Sequence::List(Delimiter::Parenthesis)),
+        Some('[') => open_sequence(input, frames, Sequence::List(Delimiter::Bracket)),
+        Some('{') => {
+            let start = input.position();
+            expect_text("{")(input)?;
+            frames.push(Frame::Object {
+                start,
+                entries: Vec::new(),
+                progress: ObjectProgress::ExpectingKey,
+            });
+            Ok(Step::Resume)
+        }
+        Some('\'' | '`' | ',') => open_quoted(input, frames),
+        Some('"') => leaf(input, string),
+        Some('|') => leaf(input, |input: &mut Input<Source>| {
+            quoted_identifier(input).map(ENotation::Identifier)
+        }),
+        Some('#') => match input.peek_nth(1) {
+            Some('(') => open_sequence(input, frames, Sequence::Vector(Delimiter::Parenthesis)),
+            Some('[') => open_sequence(input, frames, Sequence::Vector(Delimiter::Bracket)),
+            Some('{') => open_sequence(input, frames, Sequence::Set),
+            Some('\'' | '`' | ',') => open_quoted(input, frames),
+            Some('\\') => leaf(input, character),
+            Some('%') => leaf(input, atom),
+            _ => leaf(input, boolean),
+        },
+        Some(start) if is_atom_character(start) => leaf(input, atom),
         Some(unexpected) => input.error(format!("unexpected `{unexpected}`")),
         None => input.error("unexpected end of input"),
     }
 }
 
-fn hash_notation<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
-    match input.peek_nth(1) {
-        Some('(') => vector(Delimiter::Parenthesis)(input),
-        Some('[') => vector(Delimiter::Bracket)(input),
-        Some('{') => set(input),
-        Some('\'' | '`' | ',') => quoted(input),
-        Some('\\') => character(input),
-        Some('%') => atom(input),
-        _ => boolean(input),
+fn resume<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    frames: &mut Vec<Frame>,
+) -> ParseResult<Step> {
+    if skip_until_datum_comment(input) {
+        frames.push(Frame::DatumComment);
+        return Ok(Step::Resume);
     }
+    let frame = frames.last_mut().expect("resume runs inside a frame");
+    match frame {
+        Frame::Sequence { sequence, .. } => {
+            let close = sequence.close();
+            match input.peek() {
+                Some(next) if next == close => {
+                    input.advance();
+                    let Some(Frame::Sequence {
+                        sequence,
+                        start,
+                        elements,
+                    }) = frames.pop()
+                    else {
+                        unreachable!("top frame is a sequence");
+                    };
+                    Ok(Step::Return(Spanned {
+                        span: input.span_since(start),
+                        value: sequence.notation(elements),
+                    }))
+                }
+                None => input.error(format!("expected `{close}` before end of input")),
+                Some(_) => Ok(Step::Begin),
+            }
+        }
+        Frame::Object { progress, .. } => match progress {
+            ObjectProgress::ExpectingKey => {
+                if input.peek() == Some('}') {
+                    return close_object(input, frames);
+                }
+                *progress = ObjectProgress::AfterKey(spanned(object_key)(input)?);
+                Ok(Step::Resume)
+            }
+            ObjectProgress::AfterKey(key) => {
+                let found = input.peek();
+                if found != Some(':') {
+                    return input.error(format!(
+                        "expected `:` after object key `{}`, found {}",
+                        key.value,
+                        describe(found)
+                    ));
+                }
+                input.advance();
+                let ObjectProgress::AfterKey(key) =
+                    std::mem::replace(progress, ObjectProgress::AfterEntry)
+                else {
+                    unreachable!("progress is after a key");
+                };
+                *progress = ObjectProgress::AfterColon(key);
+                Ok(Step::Resume)
+            }
+            ObjectProgress::AfterColon(key) => {
+                if let found @ (None | Some('}')) = input.peek() {
+                    return input.error(format!(
+                        "expected a value for object key `{}`, found {}",
+                        key.value,
+                        describe(found)
+                    ));
+                }
+                Ok(Step::Begin)
+            }
+            ObjectProgress::AfterEntry => match input.peek() {
+                Some(',') => {
+                    input.advance();
+                    *progress = ObjectProgress::ExpectingKey;
+                    Ok(Step::Resume)
+                }
+                Some('}') => close_object(input, frames),
+                _ => input.error("expected `,` or `}`"),
+            },
+        },
+        Frame::Quoted { .. } | Frame::DatumComment => Ok(Step::Begin),
+    }
+}
+
+fn close_object<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    frames: &mut Vec<Frame>,
+) -> ParseResult<Step> {
+    expect_text("}")(input)?;
+    let Some(Frame::Object { start, entries, .. }) = frames.pop() else {
+        unreachable!("top frame is an object");
+    };
+    Ok(Step::Return(Spanned {
+        span: input.span_since(start),
+        value: ENotation::Object { entries },
+    }))
 }
 
 fn quote_kind<Source: CharacterSource>(input: &mut Input<Source>) -> Option<QuoteKind> {
@@ -344,17 +540,6 @@ fn quote_kind<Source: CharacterSource>(input: &mut Input<Source>) -> Option<Quot
         },
         _ => None,
     }
-}
-
-fn quoted<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
-    let Some(kind) = quote_kind(input) else {
-        return input.error("expected a quote prefix");
-    };
-    let notation = prefixed(kind.prefix(), notation)(input)?;
-    Ok(ENotation::Quoted {
-        kind,
-        notation: Box::new(notation),
-    })
 }
 
 fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
@@ -572,64 +757,4 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
         }
         AtomClass::Identifier => Ok(ENotation::Identifier(text)),
     }
-}
-
-fn list<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotation> {
-    move |input: &mut Input<Source>| {
-        let elements = match delimiter {
-            Delimiter::Parenthesis => delimited("(", repeat_until(')', notation), ")")(input)?,
-            Delimiter::Bracket => delimited("[", repeat_until(']', notation), "]")(input)?,
-        };
-        Ok(ENotation::List {
-            delimiter,
-            elements,
-        })
-    }
-}
-
-fn vector<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotation> {
-    move |input: &mut Input<Source>| {
-        let elements = match delimiter {
-            Delimiter::Parenthesis => delimited("#(", repeat_until(')', notation), ")")(input)?,
-            Delimiter::Bracket => delimited("#[", repeat_until(']', notation), "]")(input)?,
-        };
-        Ok(ENotation::Vector {
-            delimiter,
-            elements,
-        })
-    }
-}
-
-fn set<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
-    let elements = delimited("#{", repeat_until('}', notation), "}")(input)?;
-    Ok(ENotation::Set { elements })
-}
-
-fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotation> {
-    let entries = delimited("{", separated_until(',', '}', object_entry), "}")(input)?;
-    Ok(ENotation::Object { entries })
-}
-
-fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ObjectEntry> {
-    let key = spanned(object_key)(input)?;
-    skip_trivia(input)?;
-    let found = input.peek();
-    if found != Some(':') {
-        return input.error(format!(
-            "expected `:` after object key `{}`, found {}",
-            key.value,
-            describe(found)
-        ));
-    }
-    input.advance();
-    skip_trivia(input)?;
-    if let found @ (None | Some('}')) = input.peek() {
-        return input.error(format!(
-            "expected a value for object key `{}`, found {}",
-            key.value,
-            describe(found)
-        ));
-    }
-    let value = notation(input)?;
-    Ok(ObjectEntry { key, value })
 }
