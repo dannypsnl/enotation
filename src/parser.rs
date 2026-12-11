@@ -2,8 +2,10 @@ use std::collections::VecDeque;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::str::Chars;
 
-use crate::float::Float;
-use crate::{Delimiter, DiagnosticSpan, EFile, ENotation, ENotationBody, ObjectEntry, QuoteKind};
+use crate::syntax::{
+    DecimalLiteral, Delimiter, DiagnosticSpan, ENotation, ENotationBody, FloatLiteral, ObjectEntry,
+    QuoteKind,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -241,8 +243,8 @@ fn complete<'source, T>(
     }
 }
 
-pub fn parse_file(source: &str) -> ParseResult<EFile> {
-    complete(source, file)
+pub fn parse_notations(source: &str) -> ParseResult<Vec<ENotation>> {
+    complete(source, notations)
 }
 
 pub fn parse_notation(source: &str) -> ParseResult<ENotation> {
@@ -281,12 +283,12 @@ pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) ->
     }
 }
 
-fn file<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<EFile> {
+fn notations<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Vec<ENotation>> {
     let mut notations = Vec::new();
     loop {
         skip_trivia(input)?;
         if input.peek().is_none() {
-            return Ok(EFile { notations });
+            return Ok(notations);
         }
         notations.push(notation(input)?);
     }
@@ -476,6 +478,40 @@ impl NumberState {
     }
 }
 
+fn is_special_float_literal(text: &str) -> bool {
+    matches!(text, "+inf.0" | "-inf.0" | "+nan.0" | "-nan.0")
+}
+
+fn float_literal_from_text(text: &str) -> FloatLiteral {
+    match text {
+        "+inf.0" => FloatLiteral::PositiveInfinity,
+        "-inf.0" => FloatLiteral::NegativeInfinity,
+        "+nan.0" | "-nan.0" => FloatLiteral::NotANumber,
+        decimal => FloatLiteral::Finite(decimal_literal_from_text(decimal)),
+    }
+}
+
+pub(crate) fn decimal_literal_from_text(text: &str) -> DecimalLiteral {
+    let without_separators = text.replace('_', "");
+    let (negative, unsigned) = match without_separators.strip_prefix('-') {
+        Some(unsigned) => (true, unsigned),
+        None => (
+            false,
+            without_separators
+                .strip_prefix('+')
+                .unwrap_or(&without_separators),
+        ),
+    };
+    let (integer_part, fraction_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    DecimalLiteral {
+        negative,
+        digits: format!("{integer_part}{fraction_part}")
+            .parse()
+            .expect("decimal digits accepted by BigUint"),
+        digits_after_point: fraction_part.len(),
+    }
+}
+
 enum AtomClass {
     Integer,
     Rational,
@@ -490,7 +526,7 @@ fn classify_atom(text: &str) -> AtomClass {
         NumberState::Numerator => AtomClass::Integer,
         NumberState::Denominator => AtomClass::Rational,
         NumberState::Fraction => AtomClass::Float,
-        _ if Float::is_special_literal(text) => AtomClass::Float,
+        _ if is_special_float_literal(text) => AtomClass::Float,
         _ if text.starts_with('.') => AtomClass::LeadingDot,
         _ if text.starts_with('#') && !text.starts_with("#%") => AtomClass::UnknownHashSyntax,
         _ => AtomClass::Identifier,
@@ -520,7 +556,7 @@ fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENota
                     .expect("denominator syntax accepted by BigUint"),
             })
         }
-        AtomClass::Float => Ok(ENotationBody::Float(Float::from_literal_text(&text))),
+        AtomClass::Float => Ok(ENotationBody::Float(float_literal_from_text(&text))),
         AtomClass::LeadingDot => start.error(format!("identifier `{text}` cannot start with `.`")),
         AtomClass::UnknownHashSyntax => start.error(format!("unknown `#` syntax `{text}`")),
         AtomClass::Identifier => Ok(ENotationBody::Identifier(text)),

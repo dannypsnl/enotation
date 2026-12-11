@@ -1,10 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, Read, Write};
 
 use num_bigint::{BigInt, BigUint, Sign};
 
-use crate::float::{Decimal, Float};
-use crate::{Delimiter, DiagnosticSpan, EFile, ENotation, ENotationBody, ObjectEntry, QuoteKind};
+use crate::syntax::QuoteKind;
+use crate::value::{Decimal, Rational, Value, greatest_common_divisor};
 
 const TAG_FALSE: u8 = 0x00;
 const TAG_TRUE: u8 = 0x01;
@@ -35,29 +36,6 @@ const QUOTE_KINDS_IN_TAG_ORDER: [QuoteKind; 8] = [
 ];
 
 const MAXIMUM_NESTING_DEPTH: usize = 128;
-
-#[derive(Debug)]
-pub enum BinaryEncodeError {
-    ZeroDenominator,
-    DuplicateObjectKey { key: String },
-    InputOutput(io::Error),
-}
-
-impl Display for BinaryEncodeError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FormatResult {
-        match self {
-            BinaryEncodeError::ZeroDenominator => {
-                write!(formatter, "rational with zero denominator has no value")
-            }
-            BinaryEncodeError::DuplicateObjectKey { key } => {
-                write!(formatter, "object has duplicate key `{key}`")
-            }
-            BinaryEncodeError::InputOutput(error) => write!(formatter, "write error: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for BinaryEncodeError {}
 
 #[derive(Debug)]
 pub struct BinaryDecodeError {
@@ -118,7 +96,7 @@ impl Display for BinaryDecodeError {
                 write!(formatter, "object keys are not strictly ascending")
             }
             BinaryDecodeErrorKind::TrailingBytes => {
-                write!(formatter, "trailing bytes after notation")
+                write!(formatter, "trailing bytes after value")
             }
             BinaryDecodeErrorKind::NestingTooDeep => {
                 write!(formatter, "nesting deeper than {MAXIMUM_NESTING_DEPTH}")
@@ -130,27 +108,22 @@ impl Display for BinaryDecodeError {
 
 impl std::error::Error for BinaryDecodeError {}
 
-pub fn encode_notation(notation: &ENotation) -> Result<Vec<u8>, BinaryEncodeError> {
+pub fn encode_value(value: &Value) -> Vec<u8> {
     let mut output = Vec::new();
-    encode_body(&notation.body, &mut output)?;
-    Ok(output)
+    encode_into(value, &mut output);
+    output
 }
 
-pub fn encode_file(file: &EFile) -> Result<Vec<u8>, BinaryEncodeError> {
+pub fn encode_values(values: &[Value]) -> Vec<u8> {
     let mut output = Vec::new();
-    for notation in &file.notations {
-        encode_body(&notation.body, &mut output)?;
+    for value in values {
+        encode_into(value, &mut output);
     }
-    Ok(output)
+    output
 }
 
-pub fn write_notation<Writer: Write>(
-    writer: &mut Writer,
-    notation: &ENotation,
-) -> Result<(), BinaryEncodeError> {
-    writer
-        .write_all(&encode_notation(notation)?)
-        .map_err(BinaryEncodeError::InputOutput)
+pub fn write_value<Writer: Write>(writer: &mut Writer, value: &Value) -> io::Result<()> {
+    writer.write_all(&encode_value(value))
 }
 
 fn write_varint(output: &mut Vec<u8>, mut value: u64) {
@@ -186,15 +159,6 @@ fn write_text(output: &mut Vec<u8>, text: &str) {
     output.extend_from_slice(text.as_bytes());
 }
 
-fn greatest_common_divisor(mut left: BigUint, mut right: BigUint) -> BigUint {
-    while right != BigUint::ZERO {
-        let remainder = &left % &right;
-        left = right;
-        right = remainder;
-    }
-    left
-}
-
 fn quote_kind_tag(kind: QuoteKind) -> u8 {
     let index = QUOTE_KINDS_IN_TAG_ORDER
         .iter()
@@ -203,130 +167,89 @@ fn quote_kind_tag(kind: QuoteKind) -> u8 {
     TAG_FIRST_QUOTED + index as u8
 }
 
-fn encode_rational(
-    output: &mut Vec<u8>,
-    numerator: &BigInt,
-    denominator: &BigUint,
-) -> Result<(), BinaryEncodeError> {
-    if *denominator == BigUint::ZERO {
-        return Err(BinaryEncodeError::ZeroDenominator);
-    }
-    let divisor = greatest_common_divisor(numerator.magnitude().clone(), denominator.clone());
-    let reduced_numerator = numerator / BigInt::from(divisor.clone());
-    let reduced_denominator = denominator / &divisor;
-    if reduced_denominator == BigUint::from(1u8) {
-        output.push(TAG_INTEGER);
-        write_signed(output, &reduced_numerator);
-    } else {
-        output.push(TAG_RATIONAL);
-        write_signed(output, &reduced_numerator);
-        write_unsigned(output, &reduced_denominator);
-    }
-    Ok(())
-}
-
-fn encode_float(output: &mut Vec<u8>, float: &Float) {
-    match float {
-        Float::NotANumber => output.push(TAG_NOT_A_NUMBER),
-        Float::PositiveInfinity => output.push(TAG_POSITIVE_INFINITY),
-        Float::NegativeInfinity => output.push(TAG_NEGATIVE_INFINITY),
-        Float::Finite(decimal) => {
-            let normalized = decimal.normalized();
-            let sign = if normalized.negative {
-                Sign::Minus
-            } else {
-                Sign::Plus
-            };
-            output.push(TAG_DECIMAL);
-            write_length(output, normalized.fraction_digits);
-            write_signed(output, &BigInt::from_biguint(sign, normalized.significand));
-        }
-    }
-}
-
-fn encode_elements(
+fn encode_elements<'value>(
     output: &mut Vec<u8>,
     tag: u8,
-    elements: &[ENotation],
-) -> Result<(), BinaryEncodeError> {
+    count: usize,
+    elements: impl Iterator<Item = &'value Value>,
+) {
     output.push(tag);
-    write_length(output, elements.len());
+    write_length(output, count);
     for element in elements {
-        encode_body(&element.body, output)?;
+        encode_into(element, output);
     }
-    Ok(())
 }
 
-fn encode_set(output: &mut Vec<u8>, elements: &[ENotation]) -> Result<(), BinaryEncodeError> {
-    let mut encoded_elements = elements
-        .iter()
-        .map(encode_notation)
-        .collect::<Result<Vec<_>, _>>()?;
+fn encode_set(output: &mut Vec<u8>, elements: &BTreeSet<Value>) {
+    let mut encoded_elements: Vec<Vec<u8>> = elements.iter().map(encode_value).collect();
     encoded_elements.sort();
-    encoded_elements.dedup();
     output.push(TAG_SET);
     write_length(output, encoded_elements.len());
     for encoded_element in encoded_elements {
         output.extend_from_slice(&encoded_element);
     }
-    Ok(())
 }
 
-fn encode_object(output: &mut Vec<u8>, entries: &[ObjectEntry]) -> Result<(), BinaryEncodeError> {
-    let mut sorted_entries: Vec<&ObjectEntry> = entries.iter().collect();
-    sorted_entries.sort_by(|left, right| left.key.cmp(&right.key));
-    if let Some(duplicate) = sorted_entries
-        .windows(2)
-        .find(|pair| pair[0].key == pair[1].key)
-    {
-        return Err(BinaryEncodeError::DuplicateObjectKey {
-            key: duplicate[0].key.clone(),
-        });
-    }
+fn encode_object(output: &mut Vec<u8>, entries: &BTreeMap<String, Value>) {
     output.push(TAG_OBJECT);
-    write_length(output, sorted_entries.len());
-    for entry in sorted_entries {
-        write_text(output, &entry.key);
-        encode_body(&entry.value.body, output)?;
+    write_length(output, entries.len());
+    for (key, value) in entries {
+        write_text(output, key);
+        encode_into(value, output);
     }
-    Ok(())
 }
 
-fn encode_body(body: &ENotationBody, output: &mut Vec<u8>) -> Result<(), BinaryEncodeError> {
-    match body {
-        ENotationBody::Boolean(false) => output.push(TAG_FALSE),
-        ENotationBody::Boolean(true) => output.push(TAG_TRUE),
-        ENotationBody::Character(character) => {
+fn encode_decimal(output: &mut Vec<u8>, decimal: &Decimal) {
+    let sign = if decimal.negative {
+        Sign::Minus
+    } else {
+        Sign::Plus
+    };
+    output.push(TAG_DECIMAL);
+    write_length(output, decimal.digits_after_point);
+    write_signed(output, &BigInt::from_biguint(sign, decimal.digits.clone()));
+}
+
+fn encode_into(value: &Value, output: &mut Vec<u8>) {
+    match value {
+        Value::Boolean(false) => output.push(TAG_FALSE),
+        Value::Boolean(true) => output.push(TAG_TRUE),
+        Value::NotANumber => output.push(TAG_NOT_A_NUMBER),
+        Value::PositiveInfinity => output.push(TAG_POSITIVE_INFINITY),
+        Value::NegativeInfinity => output.push(TAG_NEGATIVE_INFINITY),
+        Value::Character(character) => {
             output.push(TAG_CHARACTER);
             write_varint(output, u64::from(u32::from(*character)));
         }
-        ENotationBody::Integer(integer) => {
+        Value::Integer(integer) => {
             output.push(TAG_INTEGER);
             write_signed(output, integer);
         }
-        ENotationBody::Rational {
-            numerator,
-            denominator,
-        } => encode_rational(output, numerator, denominator)?,
-        ENotationBody::Float(float) => encode_float(output, float),
-        ENotationBody::String(string) => {
+        Value::Rational(rational) => {
+            output.push(TAG_RATIONAL);
+            write_signed(output, &rational.numerator);
+            write_unsigned(output, &rational.denominator);
+        }
+        Value::Decimal(decimal) => encode_decimal(output, decimal),
+        Value::String(string) => {
             output.push(TAG_STRING);
             write_text(output, string);
         }
-        ENotationBody::Identifier(name) => {
+        Value::Identifier(name) => {
             output.push(TAG_IDENTIFIER);
             write_text(output, name);
         }
-        ENotationBody::List { elements, .. } => encode_elements(output, TAG_LIST, elements)?,
-        ENotationBody::Vector { elements, .. } => encode_elements(output, TAG_VECTOR, elements)?,
-        ENotationBody::Set { elements } => encode_set(output, elements)?,
-        ENotationBody::Object { entries } => encode_object(output, entries)?,
-        ENotationBody::Quoted { kind, notation } => {
+        Value::List(elements) => encode_elements(output, TAG_LIST, elements.len(), elements.iter()),
+        Value::Vector(elements) => {
+            encode_elements(output, TAG_VECTOR, elements.len(), elements.iter())
+        }
+        Value::Set(elements) => encode_set(output, elements),
+        Value::Object(entries) => encode_object(output, entries),
+        Value::Quoted { kind, value } => {
             output.push(quote_kind_tag(*kind));
-            encode_body(&notation.body, output)?;
+            encode_into(value, output);
         }
     }
-    Ok(())
 }
 
 trait ByteSource {
@@ -516,37 +439,27 @@ impl<Source: ByteSource> Decoder<Source> {
         }
     }
 
-    fn notation(&mut self) -> Result<ENotation, BinaryDecodeError> {
+    fn value(&mut self) -> Result<Value, BinaryDecodeError> {
         let tag_offset = self.offset;
         let tag = self.byte()?;
-        self.notation_with_tag(tag, tag_offset)
+        self.value_with_tag(tag, tag_offset)
     }
 
-    fn notation_with_tag(
-        &mut self,
-        tag: u8,
-        tag_offset: usize,
-    ) -> Result<ENotation, BinaryDecodeError> {
-        let body = match tag {
-            TAG_FALSE => ENotationBody::Boolean(false),
-            TAG_TRUE => ENotationBody::Boolean(true),
-            TAG_NOT_A_NUMBER => ENotationBody::Float(Float::NotANumber),
-            TAG_POSITIVE_INFINITY => ENotationBody::Float(Float::PositiveInfinity),
-            TAG_NEGATIVE_INFINITY => ENotationBody::Float(Float::NegativeInfinity),
+    fn value_with_tag(&mut self, tag: u8, tag_offset: usize) -> Result<Value, BinaryDecodeError> {
+        Ok(match tag {
+            TAG_FALSE => Value::Boolean(false),
+            TAG_TRUE => Value::Boolean(true),
+            TAG_NOT_A_NUMBER => Value::NotANumber,
+            TAG_POSITIVE_INFINITY => Value::PositiveInfinity,
+            TAG_NEGATIVE_INFINITY => Value::NegativeInfinity,
             TAG_CHARACTER => self.character()?,
-            TAG_INTEGER => ENotationBody::Integer(self.signed()?),
+            TAG_INTEGER => Value::Integer(self.signed()?),
             TAG_RATIONAL => self.rational(tag_offset)?,
             TAG_DECIMAL => self.decimal(tag_offset)?,
-            TAG_STRING => ENotationBody::String(self.text()?),
-            TAG_IDENTIFIER => ENotationBody::Identifier(self.text()?),
-            TAG_LIST => ENotationBody::List {
-                delimiter: Delimiter::Parenthesis,
-                elements: self.nested(tag_offset, Self::elements)?,
-            },
-            TAG_VECTOR => ENotationBody::Vector {
-                delimiter: Delimiter::Parenthesis,
-                elements: self.nested(tag_offset, Self::elements)?,
-            },
+            TAG_STRING => Value::String(self.text()?),
+            TAG_IDENTIFIER => Value::Identifier(self.text()?),
+            TAG_LIST => Value::List(self.nested(tag_offset, Self::elements)?),
+            TAG_VECTOR => Value::Vector(self.nested(tag_offset, Self::elements)?),
             TAG_SET => self.nested(tag_offset, Self::set)?,
             TAG_OBJECT => self.nested(tag_offset, Self::object)?,
             quoted_tag
@@ -554,17 +467,13 @@ impl<Source: ByteSource> Decoder<Source> {
                     .contains(&quoted_tag) =>
             {
                 let kind = QUOTE_KINDS_IN_TAG_ORDER[usize::from(quoted_tag - TAG_FIRST_QUOTED)];
-                let notation = self.nested(tag_offset, Self::notation)?;
-                ENotationBody::Quoted {
+                let value = self.nested(tag_offset, Self::value)?;
+                Value::Quoted {
                     kind,
-                    notation: Box::new(notation),
+                    value: Box::new(value),
                 }
             }
             unknown => return self.fail(tag_offset, BinaryDecodeErrorKind::UnknownTag(unknown)),
-        };
-        Ok(ENotation {
-            span: DiagnosticSpan::default(),
-            body,
         })
     }
 
@@ -582,16 +491,16 @@ impl<Source: ByteSource> Decoder<Source> {
         result
     }
 
-    fn character(&mut self) -> Result<ENotationBody, BinaryDecodeError> {
+    fn character(&mut self) -> Result<Value, BinaryDecodeError> {
         let start = self.offset;
         let scalar = self.varint()?;
         match u32::try_from(scalar).ok().and_then(char::from_u32) {
-            Some(character) => Ok(ENotationBody::Character(character)),
+            Some(character) => Ok(Value::Character(character)),
             None => self.fail(start, BinaryDecodeErrorKind::InvalidCharacter),
         }
     }
 
-    fn rational(&mut self, tag_offset: usize) -> Result<ENotationBody, BinaryDecodeError> {
+    fn rational(&mut self, tag_offset: usize) -> Result<Value, BinaryDecodeError> {
         let numerator = self.signed()?;
         let denominator = self.unsigned()?;
         let reduced = greatest_common_divisor(numerator.magnitude().clone(), denominator.clone())
@@ -599,25 +508,29 @@ impl<Source: ByteSource> Decoder<Source> {
         if denominator < BigUint::from(2u8) || !reduced {
             return self.fail(tag_offset, BinaryDecodeErrorKind::NonCanonicalRational);
         }
-        Ok(ENotationBody::Rational {
+        Ok(Value::Rational(Rational {
             numerator,
             denominator,
-        })
+        }))
     }
 
-    fn decimal(&mut self, tag_offset: usize) -> Result<ENotationBody, BinaryDecodeError> {
-        let fraction_digits = self.length()?;
-        let significand = self.signed()?;
-        let decimal = Decimal {
-            negative: significand.sign() == Sign::Minus,
-            significand: significand.magnitude().clone(),
-            fraction_digits,
-        };
-        let normalized = decimal.normalized();
-        if normalized.fraction_digits != decimal.fraction_digits {
+    fn decimal(&mut self, tag_offset: usize) -> Result<Value, BinaryDecodeError> {
+        let digits_after_point = self.length()?;
+        let signed_digits = self.signed()?;
+        let decoded = Value::Decimal(Decimal {
+            negative: signed_digits.sign() == Sign::Minus,
+            digits: signed_digits.magnitude().clone(),
+            digits_after_point,
+        });
+        let canonical = Value::decimal(
+            signed_digits.sign() == Sign::Minus,
+            signed_digits.magnitude().clone(),
+            digits_after_point,
+        );
+        if decoded != canonical {
             return self.fail(tag_offset, BinaryDecodeErrorKind::NonCanonicalDecimal);
         }
-        Ok(ENotationBody::Float(Float::Finite(decimal)))
+        Ok(decoded)
     }
 
     fn element_count(&mut self) -> Result<usize, BinaryDecodeError> {
@@ -629,23 +542,23 @@ impl<Source: ByteSource> Decoder<Source> {
         Ok(count)
     }
 
-    fn elements(&mut self) -> Result<Vec<ENotation>, BinaryDecodeError> {
+    fn elements(&mut self) -> Result<Vec<Value>, BinaryDecodeError> {
         let count = self.element_count()?;
         let mut elements = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
-            elements.push(self.notation()?);
+            elements.push(self.value()?);
         }
         Ok(elements)
     }
 
-    fn set(&mut self) -> Result<ENotationBody, BinaryDecodeError> {
+    fn set(&mut self) -> Result<Value, BinaryDecodeError> {
         let count = self.element_count()?;
-        let mut elements = Vec::with_capacity(count.min(1024));
+        let mut elements = BTreeSet::new();
         let mut previous_encoding: Option<Vec<u8>> = None;
         for _ in 0..count {
             let element_offset = self.offset;
-            let element = self.notation()?;
-            let encoding = encode_notation(&element).expect("decoded notation is encodable");
+            let element = self.value()?;
+            let encoding = encode_value(&element);
             if previous_encoding.is_some_and(|previous| previous >= encoding) {
                 return self.fail(
                     element_offset,
@@ -653,54 +566,54 @@ impl<Source: ByteSource> Decoder<Source> {
                 );
             }
             previous_encoding = Some(encoding);
-            elements.push(element);
+            elements.insert(element);
         }
-        Ok(ENotationBody::Set { elements })
+        Ok(Value::Set(elements))
     }
 
-    fn object(&mut self) -> Result<ENotationBody, BinaryDecodeError> {
+    fn object(&mut self) -> Result<Value, BinaryDecodeError> {
         let count = self.element_count()?;
-        let mut entries: Vec<ObjectEntry> = Vec::with_capacity(count.min(1024));
+        let mut entries = BTreeMap::new();
+        let mut previous_key: Option<String> = None;
         for _ in 0..count {
             let key_offset = self.offset;
             let key = self.text()?;
-            if entries.last().is_some_and(|previous| previous.key >= key) {
+            if previous_key.is_some_and(|previous| previous >= key) {
                 return self.fail(
                     key_offset,
                     BinaryDecodeErrorKind::UnsortedOrDuplicateObjectKeys,
                 );
             }
-            let value = self.notation()?;
-            entries.push(ObjectEntry { key, value });
+            previous_key = Some(key.clone());
+            let value = self.value()?;
+            entries.insert(key, value);
         }
-        Ok(ENotationBody::Object { entries })
+        Ok(Value::Object(entries))
     }
 }
 
-pub fn decode_notation(bytes: &[u8]) -> Result<ENotation, BinaryDecodeError> {
+pub fn decode_value(bytes: &[u8]) -> Result<Value, BinaryDecodeError> {
     let mut decoder = Decoder::new(SliceBytes { remaining: bytes });
-    let notation = decoder.notation()?;
+    let value = decoder.value()?;
     if !decoder.source.remaining.is_empty() {
         return decoder.fail(decoder.offset, BinaryDecodeErrorKind::TrailingBytes);
     }
-    Ok(notation)
+    Ok(value)
 }
 
-pub fn decode_file(bytes: &[u8]) -> Result<EFile, BinaryDecodeError> {
+pub fn decode_values(bytes: &[u8]) -> Result<Vec<Value>, BinaryDecodeError> {
     let mut decoder = Decoder::new(SliceBytes { remaining: bytes });
-    let mut notations = Vec::new();
+    let mut values = Vec::new();
     while !decoder.source.remaining.is_empty() {
-        notations.push(decoder.notation()?);
+        values.push(decoder.value()?);
     }
-    Ok(EFile { notations })
+    Ok(values)
 }
 
-pub fn read_notation<Reader: Read>(
-    reader: &mut Reader,
-) -> Result<Option<ENotation>, BinaryDecodeError> {
+pub fn read_value<Reader: Read>(reader: &mut Reader) -> Result<Option<Value>, BinaryDecodeError> {
     let mut decoder = Decoder::new(ReaderBytes { reader });
     match decoder.optional_byte()? {
         None => Ok(None),
-        Some(tag) => decoder.notation_with_tag(tag, 0).map(Some),
+        Some(tag) => decoder.value_with_tag(tag, 0).map(Some),
     }
 }

@@ -43,12 +43,12 @@ For data `'x` `` `x `` `,x` `,@x`, and for syntax `#'x` `` #`x `` `#,x` `#,@x`.
 
 ### Binary canonical encoding
 
-Equal values encode to identical bytes, so an encoding can be hashed, compared, or signed.
+The encoding is of values, not of how they were written: equal values encode to identical bytes, so an encoding can be hashed, compared, or signed. A notation becomes a value first; `1/0` and an object with a duplicate key have no value and are reported with their span.
 
 - One tag byte per kind. Lengths are minimal unsigned LEB128. Integers are minimal big-endian two's complement.
-- `1.50` = `1.5`, `-0.0` = `0.0`, `10/20` = `1/2`, `4/2` = `2`, `(a)` = `[a]`. Spans are not encoded.
-- Set elements are sorted and deduplicated by their encodings. Object keys are sorted; duplicate keys cannot be encoded.
-- Every value is self-delimiting, so a file is its notations concatenated.
+- `1.50` = `1.5`, `-0.0` = `0.0`, `10/20` = `1/2`, `4/2` = `2`, `(a)` = `[a]`.
+- Set elements are deduplicated and sorted by their encodings. Object keys are sorted.
+- Every value is self-delimiting, so a file is its values concatenated.
 - The decoder rejects anything non-canonical and nesting deeper than 128.
 
 | Tag | Kind | Body |
@@ -58,11 +58,11 @@ Equal values encode to identical bytes, so an encoding can be hashed, compared, 
 | `05` | character | Unicode scalar value as varint |
 | `06` | integer | length, bytes |
 | `07` | rational | numerator, denominator (reduced, at least 2) |
-| `08` | decimal | fraction digits as varint, then significand as integer |
+| `08` | decimal | digits after the point as varint, then the signed digits as integer |
 | `09` `0A` | string, identifier | length, UTF-8 |
 | `0B` `0C` `0D` | list, vector, set | count, elements |
 | `0E` | object | count, then key (length, UTF-8) and value per entry |
-| `10`–`17` | `'` `` ` `` `,` `,@` `#'` `` #` `` `#,` `#,@` | the quoted notation |
+| `10`–`17` | `'` `` ` `` `,` `,@` `#'` `` #` `` `#,` `#,@` | the quoted value |
 
 ## Examples
 
@@ -91,22 +91,23 @@ Equal values encode to identical bytes, so an encoding can be hashed, compared, 
 ### Rust API
 
 ```rust
-use enotation::parse_file;
+use enotation::parse_notations;
 
-let lunch = parse_file(&std::fs::read_to_string("lunch.esn")?)?;
-assert_eq!(lunch.notations.len(), 4);
+let lunch = parse_notations(&std::fs::read_to_string("lunch.esn")?)?;
+assert_eq!(lunch.len(), 4);
 ```
 
 ```rust
-use enotation::{decode_notation, encode_notation, parse_notation};
+use enotation::{decode_value, encode_value, parse_notation};
 
-let bill_alice_sent = parse_notation(r#"{to : bob, amount : 10.50, memo : "lunch"}"#)?;
-let bill_bob_received = parse_notation(r#"{memo : "lunch", amount : 10.5, to : |bob|}"#)?;
+let bill_alice_sent = parse_notation(r#"{to : bob, amount : 10.50, memo : "lunch"}"#)?.to_value()?;
+let bill_bob_received = parse_notation(r#"{memo : "lunch", amount : 10.5, to : |bob|}"#)?.to_value()?;
+assert_eq!(bill_alice_sent, bill_bob_received);
 
-let signed_bytes = encode_notation(&bill_alice_sent)?;
-assert_eq!(signed_bytes, encode_notation(&bill_bob_received)?);
+let signed_bytes = encode_value(&bill_alice_sent);
+assert_eq!(signed_bytes, encode_value(&bill_bob_received));
 
-let archived = decode_notation(&signed_bytes)?;
+let archived = decode_value(&signed_bytes)?;
 assert_eq!(archived.to_string(), r#"{amount : 10.5, memo : "lunch", to : bob}"#);
 ```
 
@@ -121,13 +122,13 @@ assert_eq!(tickets, ["(order latte 2)", "(order scone 1)", "(close)"]);
 ```
 
 ```rust
-use enotation::parse_file;
+use enotation::parse_notations;
 
 let draft = "(define (greet name)\n  (string-append \"hello, \" name)";
-let mistake = parse_file(draft).unwrap_err();
+let mistake = parse_notations(draft).unwrap_err();
 assert_eq!(mistake.to_string(), "2:33: expected `)` before end of input");
 
 let fixed = format!("{draft})");
-let greet = &parse_file(&fixed)?.notations[0];
+let greet = &parse_notations(&fixed)?[0];
 assert_eq!(greet.span.source_text(&fixed), fixed);
 ```

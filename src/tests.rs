@@ -1,6 +1,6 @@
 use crate::{
-    Decimal, Delimiter, EFile, ENotation, ENotationBody, Float, QuoteKind, parse_file,
-    parse_notation,
+    DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, QuoteKind, Value,
+    parse_notation, parse_notations,
 };
 
 use insta::*;
@@ -14,11 +14,19 @@ fn body(input: &str) -> ENotationBody {
     notation(input).body
 }
 
-fn all(input: &str) -> EFile {
-    match parse_file(input) {
-        Ok(file) => file,
+fn all(input: &str) -> String {
+    match parse_notations(input) {
+        Ok(notations) => notations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
         Err(error) => panic!("{}", error),
     }
+}
+
+fn value(input: &str) -> Value {
+    notation(input).to_value().unwrap()
 }
 
 #[test]
@@ -86,13 +94,10 @@ fn parse_float_without_losing_precision() {
     assert_snapshot!(notation("1_000.000_1"), @"1000.0001");
     assert!(matches!(
         body("-12.340"),
-        ENotationBody::Float(Float::Finite(Decimal { negative: true, significand, fraction_digits: 3 }))
-            if significand == BigUint::from(12340u32)
+        ENotationBody::Float(FloatLiteral::Finite(DecimalLiteral { negative: true, digits, digits_after_point: 3 }))
+            if digits == BigUint::from(12340u32)
     ));
-    let ENotationBody::Float(tenth) = body("0.1") else {
-        panic!("expected float");
-    };
-    assert_eq!(tenth.to_f64(), 0.1);
+    assert_eq!(value("0.1").to_f64(), Some(0.1));
 }
 
 #[test]
@@ -103,7 +108,7 @@ fn parse_special_float() {
     assert_snapshot!(notation("-nan.0"), @"+nan.0");
     assert!(matches!(
         body("-inf.0"),
-        ENotationBody::Float(Float::NegativeInfinity)
+        ENotationBody::Float(FloatLiteral::NegativeInfinity)
     ));
     assert!(matches!(body("inf"), ENotationBody::Identifier(_)));
     assert!(matches!(body("+inf"), ENotationBody::Identifier(_)));
@@ -111,7 +116,7 @@ fn parse_special_float() {
 
 #[test]
 fn float_from_f64_reads_back() {
-    for value in [
+    for float in [
         f64::NAN,
         f64::INFINITY,
         f64::NEG_INFINITY,
@@ -121,14 +126,11 @@ fn float_from_f64_reads_back() {
         1e300,
         1e-300,
     ] {
-        let printed = Float::from(value).to_string();
-        let ENotationBody::Float(read_back) = body(&printed) else {
-            panic!("`{printed}` does not read back as a float");
-        };
-        let read_back = read_back.to_f64();
+        let printed = Value::from(float).to_string();
+        let read_back = value(&printed).to_f64().unwrap();
         assert!(
-            read_back.to_bits() == value.to_bits() || (value.is_nan() && read_back.is_nan()),
-            "{value} printed as `{printed}` read back as {read_back}"
+            read_back == float || (float.is_nan() && read_back.is_nan()),
+            "{float} printed as `{printed}` read back as {read_back}"
         );
     }
 }
@@ -369,8 +371,7 @@ fn parse_strings_in_notation() {
 #[test]
 fn span_tracks_line_and_column() {
     let source = "\n  (a\n   \"b\")";
-    let file = all(source);
-    let span = file.notations[0].span;
+    let span = parse_notations(source).unwrap()[0].span;
     assert_eq!(
         (span.start_line, span.start_column, span.start_offset),
         (2, 3, 3)
@@ -400,10 +401,10 @@ fn nested_span_source_text_uses_byte_offsets() {
 
 #[test]
 fn report_error_position() {
-    let error = parse_file("(1 2\n  \"oops").unwrap_err();
+    let error = parse_notations("(1 2\n  \"oops").unwrap_err();
     assert_eq!((error.line, error.column), (2, 8));
-    assert!(parse_file("(1 2").is_err());
-    assert!(parse_file(")").is_err());
+    assert!(parse_notations("(1 2").is_err());
+    assert!(parse_notations(")").is_err());
 }
 
 mod streaming {
@@ -560,20 +561,31 @@ mod binary_encoding {
     use insta::assert_snapshot;
 
     use crate::{
-        BinaryDecodeErrorKind, BinaryEncodeError, ENotationBody, decode_file, decode_notation,
-        encode_file, encode_notation, parse_file, parse_notation, read_notation,
+        BinaryDecodeErrorKind, ENotation, Value, decode_value, decode_values, encode_value,
+        encode_values, parse_notations, read_value,
     };
 
+    use super::value;
+
     fn encode(source: &str) -> Vec<u8> {
-        encode_notation(&parse_notation(source).unwrap()).unwrap()
+        encode_value(&value(source))
+    }
+
+    fn values(source: &str) -> Vec<Value> {
+        parse_notations(source)
+            .unwrap()
+            .iter()
+            .map(ENotation::to_value)
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     fn round_trip(source: &str) -> String {
-        decode_notation(&encode(source)).unwrap().to_string()
+        decode_value(&encode(source)).unwrap().to_string()
     }
 
     fn decode_error(bytes: &[u8]) -> (usize, BinaryDecodeErrorKind) {
-        let error = decode_notation(bytes).unwrap_err();
+        let error = decode_value(bytes).unwrap_err();
         (error.offset, error.kind)
     }
 
@@ -648,35 +660,49 @@ mod binary_encoding {
     #[test]
     fn decoded_values_reencode_identically() {
         let source = r#"(define x {k : #{1/3 "z" #\a}, j : '(1.25 -7)}) #t"#;
-        let bytes = encode_file(&parse_file(source).unwrap()).unwrap();
-        let decoded = decode_file(&bytes).unwrap();
-        assert_eq!(decoded.notations.len(), 2);
-        assert_eq!(encode_file(&decoded).unwrap(), bytes);
+        let bytes = encode_values(&values(source));
+        let decoded = decode_values(&bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(encode_values(&decoded), bytes);
     }
 
     #[test]
-    fn decimal_equality_follows_value() {
-        let value = |source: &str| match parse_notation(source).unwrap().body {
-            ENotationBody::Float(float) => float,
-            _ => panic!("expected float"),
-        };
+    fn values_are_compared_as_values() {
         assert_eq!(value("1.50"), value("1.5"));
         assert_eq!(value("-0.0"), value("0.000"));
         assert_ne!(value("1.5"), value("1.25"));
-        assert_eq!(value("1.50"), crate::Float::from(1.5));
+        assert_eq!(value("1.50"), Value::from(1.5));
+        assert_eq!(value("10/20"), value("1/2"));
+        assert_eq!(value("-4/2"), value("-2"));
+        assert_eq!(value("#{3 1 3}"), value("#{1 3}"));
+        assert_eq!(value("[a]"), value("(a)"));
+        let float_literal = |source: &str| match super::body(source) {
+            crate::ENotationBody::Float(literal) => literal,
+            _ => panic!("expected float"),
+        };
+        assert_ne!(
+            float_literal("1.50"),
+            float_literal("1.5"),
+            "syntax keeps how the literal was written"
+        );
     }
 
     #[test]
-    fn encode_rejects_values_without_canonical_form() {
-        let encode_error = |source: &str| encode_notation(&parse_notation(source).unwrap());
-        assert!(matches!(
-            encode_error("1/0"),
-            Err(BinaryEncodeError::ZeroDenominator)
-        ));
-        assert!(matches!(
-            encode_error("{a : 1, b : 2, a : 3}"),
-            Err(BinaryEncodeError::DuplicateObjectKey { key }) if key == "a"
-        ));
+    fn notations_without_a_value_report_where() {
+        let source = "(x 1/0)";
+        let error = super::notation(source).to_value().unwrap_err();
+        assert_eq!(error.kind, crate::ValueErrorKind::ZeroDenominator);
+        assert_eq!(error.span.source_text(source), "1/0");
+
+        let source = "{a : 1, b : 2, a : 3}";
+        let error = super::notation(source).to_value().unwrap_err();
+        assert_eq!(
+            error.kind,
+            crate::ValueErrorKind::DuplicateObjectKey {
+                key: "a".to_string()
+            }
+        );
+        assert_eq!(error.span.source_text(source), "3");
     }
 
     #[test]
@@ -755,27 +781,27 @@ mod binary_encoding {
     fn decodes_nesting_up_to_the_limit() {
         let mut deepest_allowed = [0x0B, 0x01].repeat(128);
         deepest_allowed.push(0x01);
-        assert!(decode_notation(&deepest_allowed).is_ok());
+        assert!(decode_value(&deepest_allowed).is_ok());
         let mut one_deeper = [0x0B, 0x01].repeat(129);
         one_deeper.push(0x01);
         assert!(matches!(
-            decode_notation(&one_deeper).unwrap_err().kind,
+            decode_value(&one_deeper).unwrap_err().kind,
             BinaryDecodeErrorKind::NestingTooDeep
         ));
     }
 
     #[test]
-    fn reads_concatenated_notations_from_a_reader() {
-        let bytes = encode_file(&parse_file("1 (a) \"s\"").unwrap()).unwrap();
+    fn reads_concatenated_values_from_a_reader() {
+        let bytes = encode_values(&values("1 (a) \"s\""));
         let mut reader = Cursor::new(bytes);
         let mut printed = Vec::new();
-        while let Some(notation) = read_notation(&mut reader).unwrap() {
-            printed.push(notation.to_string());
+        while let Some(value) = read_value(&mut reader).unwrap() {
+            printed.push(value.to_string());
         }
         assert_eq!(printed, ["1", "(a)", "\"s\""]);
 
         let mut truncated = Cursor::new(vec![0x0B, 0x02, 0x01]);
-        let error = read_notation(&mut truncated).unwrap_err();
+        let error = read_value(&mut truncated).unwrap_err();
         assert!(matches!(
             error.kind,
             BinaryDecodeErrorKind::UnexpectedEndOfInput
