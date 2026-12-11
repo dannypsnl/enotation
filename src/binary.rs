@@ -402,14 +402,14 @@ impl DecodeFrame {
                 vector: false,
                 elements,
                 ..
-            } => Value::List(elements),
+            } => Value::List(elements.into()),
             DecodeFrame::Sequence {
                 vector: true,
                 elements,
                 ..
-            } => Value::Vector(elements),
-            DecodeFrame::Set { elements, .. } => Value::Set(elements),
-            DecodeFrame::Object { entries, .. } => Value::Object(entries),
+            } => Value::Vector(elements.into()),
+            DecodeFrame::Set { elements, .. } => Value::Set(elements.into()),
+            DecodeFrame::Object { entries, .. } => Value::Object(entries.into()),
             DecodeFrame::Quoted(_) => unreachable!("quotes finish with their value"),
         }
     }
@@ -575,7 +575,7 @@ impl<Source: ByteSource> Decoder<Source> {
                     frames.pop();
                     completed = Value::Quoted {
                         kind,
-                        value: Box::new(completed),
+                        value: completed.into(),
                     };
                     continue;
                 }

@@ -4,6 +4,8 @@ use std::ops::Range;
 use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 
+use crate::children::{BoxedNotation, Notations, ObjectEntries};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spanned<T> {
     pub span: Span,
@@ -24,21 +26,21 @@ pub enum ENotation {
     Identifier(String),
     List {
         delimiter: Delimiter,
-        elements: Vec<Spanned<ENotation>>,
+        elements: Notations,
     },
     Vector {
         delimiter: Delimiter,
-        elements: Vec<Spanned<ENotation>>,
+        elements: Notations,
     },
     Set {
-        elements: Vec<Spanned<ENotation>>,
+        elements: Notations,
     },
     Object {
-        entries: Vec<ObjectEntry>,
+        entries: ObjectEntries,
     },
     Quoted {
         kind: QuoteKind,
-        notation: Box<Spanned<ENotation>>,
+        notation: BoxedNotation,
     },
 }
 

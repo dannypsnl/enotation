@@ -1,4 +1,5 @@
 pub mod binary;
+pub mod children;
 pub mod events;
 pub mod line_index;
 pub mod parser;
@@ -9,6 +10,9 @@ pub mod value;
 pub use binary::{
     BinaryDecodeError, BinaryDecodeErrorKind, ValueStream, decode_value, decode_values,
     encode_value, encode_values, read_value, write_value,
+};
+pub use children::{
+    BoxedNotation, BoxedValue, Notations, ObjectEntries, ValueMap, ValueSet, Values,
 };
 pub use events::{Container, Event, NotationAlgebra, NotationEvents};
 pub use line_index::{ColumnUnit, LineIndex, SourcePosition};

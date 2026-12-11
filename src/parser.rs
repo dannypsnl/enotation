@@ -232,19 +232,26 @@ impl PartialNode {
                 match container {
                     Container::List(delimiter) => ENotation::List {
                         delimiter,
-                        elements,
+                        elements: elements.into(),
                     },
                     Container::Vector(delimiter) => ENotation::Vector {
                         delimiter,
-                        elements,
+                        elements: elements.into(),
                     },
-                    Container::Set => ENotation::Set { elements },
+                    Container::Set => ENotation::Set {
+                        elements: elements.into(),
+                    },
                     Container::Object | Container::Quoted(_) => {
                         unreachable!("objects and quotes are not sequences")
                     }
                 },
             ),
-            PartialNode::Object { start, entries, .. } => (start, ENotation::Object { entries }),
+            PartialNode::Object { start, entries, .. } => (
+                start,
+                ENotation::Object {
+                    entries: entries.into(),
+                },
+            ),
             PartialNode::Quoted {
                 kind,
                 start,
@@ -253,7 +260,7 @@ impl PartialNode {
                 start,
                 ENotation::Quoted {
                     kind,
-                    notation: Box::new(notation.expect("a quote closes after its notation")),
+                    notation: notation.expect("a quote closes after its notation").into(),
                 },
             ),
         };

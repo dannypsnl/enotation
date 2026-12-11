@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as FormatResult};
 
 use num_bigint::{BigInt, BigUint};
 
+use crate::children::{BoxedValue, ValueMap, ValueSet, Values};
 use crate::parser::decimal_literal_from_text;
 use crate::syntax::{
     DecimalLiteral, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Span, Spanned,
@@ -21,11 +22,11 @@ pub enum Value {
     NotANumber,
     String(String),
     Identifier(String),
-    List(Vec<Value>),
-    Vector(Vec<Value>),
-    Set(BTreeSet<Value>),
-    Object(BTreeMap<String, Value>),
-    Quoted { kind: QuoteKind, value: Box<Value> },
+    List(Values),
+    Vector(Values),
+    Set(ValueSet),
+    Object(ValueMap),
+    Quoted { kind: QuoteKind, value: BoxedValue },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -265,21 +266,23 @@ impl<'notation> ValueFrame<'notation> {
                 kind: SequenceKind::List,
                 values,
                 ..
-            } => Value::List(values),
+            } => Value::List(values.into()),
             ValueFrame::Sequence {
                 kind: SequenceKind::Vector,
                 values,
                 ..
-            } => Value::Vector(values),
+            } => Value::Vector(values.into()),
             ValueFrame::Sequence {
                 kind: SequenceKind::Set,
                 values,
                 ..
             } => Value::Set(values.into_iter().collect()),
-            ValueFrame::Object { object, .. } => Value::Object(object),
+            ValueFrame::Object { object, .. } => Value::Object(object.into()),
             ValueFrame::Quoted { kind, value, .. } => Value::Quoted {
                 kind,
-                value: Box::new(value.expect("a quote receives its value before finishing")),
+                value: value
+                    .expect("a quote receives its value before finishing")
+                    .into(),
             },
         }
     }

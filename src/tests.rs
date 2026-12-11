@@ -404,7 +404,13 @@ fn parse_nesting_deeper_than_the_call_stack_allows_recursion() {
 #[test]
 fn deep_notations_print_convert_and_encode_without_recursion() {
     let depth = 5_000;
-    for (open, close) in [("(", ")"), ("#(", ")"), ("'", "")] {
+    for (open, close) in [
+        ("(", ")"),
+        ("#(", ")"),
+        ("{a : ", "}"),
+        ("'", ""),
+        ("#{", "}"),
+    ] {
         let source = format!("{}1{}", open.repeat(depth), close.repeat(depth));
         let notation = notation(&source);
         assert_eq!(notation.to_string(), source);
@@ -416,7 +422,11 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
 }
 
 fn encode_nesting_overhead(open: &str) -> usize {
-    if open == "'" { 1 } else { 2 }
+    match open {
+        "'" => 1,
+        "{a : " => 4,
+        _ => 2,
+    }
 }
 
 #[test]
