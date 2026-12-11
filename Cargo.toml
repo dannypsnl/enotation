@@ -9,6 +9,7 @@ repository = "https://github.com/dannypsnl/enotation"
 readme = "README.md"
 
 [dependencies]
+num-bigint = "0.5.1"
 serde = { version = "1.0.217", features = ["derive"] }
 
 [dev-dependencies]
