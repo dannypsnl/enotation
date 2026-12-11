@@ -54,6 +54,7 @@ impl LineIndex {
         index
     }
 
+    #[inline]
     pub(crate) fn record(&mut self, offset: usize, character: char) {
         let next_offset = offset + character.len_utf8();
         match character {

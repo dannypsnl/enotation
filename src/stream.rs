@@ -1,8 +1,9 @@
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::io::{self, BufRead};
 
+use crate::events::NotationEvents;
 use crate::line_index::LineIndex;
-use crate::parser::{Input, ParseError, notation, skip_trivia};
+use crate::parser::{ParseError, next_notation};
 use crate::syntax::{ENotation, Spanned};
 
 #[derive(Debug)]
@@ -104,7 +105,7 @@ impl<Source: Iterator<Item = io::Result<char>>> Iterator for CharactersUntilRead
 }
 
 pub struct NotationStream<Source> {
-    input: Input<CharactersUntilReadError<Source>>,
+    events: NotationEvents<CharactersUntilReadError<Source>>,
     finished: bool,
 }
 
@@ -117,7 +118,7 @@ impl<Reader: BufRead> NotationStream<ReaderCharacters<Reader>> {
 impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
     pub fn from_characters(characters: impl IntoIterator<IntoIter = Source>) -> Self {
         Self {
-            input: Input::new(CharactersUntilReadError {
+            events: NotationEvents::new(CharactersUntilReadError {
                 source: characters.into_iter(),
                 read_error: None,
             }),
@@ -126,15 +127,7 @@ impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
     }
 
     pub fn line_index(&self) -> &LineIndex {
-        self.input.line_index()
-    }
-
-    fn next_notation(&mut self) -> Result<Option<Spanned<ENotation>>, ParseError> {
-        skip_trivia(&mut self.input)?;
-        if self.input.peek().is_none() {
-            return Ok(None);
-        }
-        notation(&mut self.input).map(Some)
+        self.events.line_index()
     }
 }
 
@@ -145,12 +138,12 @@ impl<Source: Iterator<Item = io::Result<char>>> Iterator for NotationStream<Sour
         if self.finished {
             return None;
         }
-        let result = self.next_notation();
+        let result = next_notation(&mut self.events);
         if let Ok(Some(notation)) = result {
             return Some(Ok(notation));
         }
         self.finished = true;
-        if let Some(read_error) = self.input.source().read_error.take() {
+        if let Some(read_error) = self.events.source().read_error.take() {
             return Some(Err(StreamError::Read(read_error)));
         }
         match result {

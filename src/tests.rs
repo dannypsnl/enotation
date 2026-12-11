@@ -494,6 +494,86 @@ fn report_error_position() {
     assert!(parse_notations(")").is_err());
 }
 
+mod events {
+    use crate::{Container, Delimiter, Event, NotationEvents, QuoteKind, Scalar, Span, Spanned};
+
+    fn events(source: &str) -> Vec<Event> {
+        NotationEvents::new(source.chars())
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn identifier(name: &str, start: usize) -> Event {
+        Event::Scalar(Spanned {
+            span: Span {
+                start,
+                end: start + name.len(),
+            },
+            value: Scalar::Identifier(name.to_string()),
+        })
+    }
+
+    #[test]
+    fn events_follow_the_notation_structure() {
+        assert_eq!(
+            events("(a #;(b c) 'd) {k : e}"),
+            [
+                Event::Open {
+                    container: Container::List(Delimiter::Parenthesis),
+                    start: 0,
+                },
+                identifier("a", 1),
+                Event::Open {
+                    container: Container::Quoted(QuoteKind::Quote),
+                    start: 11,
+                },
+                identifier("d", 12),
+                Event::Close { end: 13 },
+                Event::Close { end: 14 },
+                Event::Open {
+                    container: Container::Object,
+                    start: 15,
+                },
+                Event::Key(Spanned {
+                    span: Span { start: 16, end: 17 },
+                    value: "k".to_string(),
+                }),
+                identifier("e", 20),
+                Event::Close { end: 22 },
+            ]
+        );
+    }
+
+    #[test]
+    fn events_stop_after_an_error() {
+        let mut events = NotationEvents::new("(a ]".chars());
+        assert!(matches!(events.next(), Some(Ok(Event::Open { .. }))));
+        assert!(matches!(events.next(), Some(Ok(Event::Scalar(_)))));
+        let error = events.next().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "1:4: unexpected `]`");
+        assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn events_do_not_build_the_tree() {
+        let depth = 1_000_000;
+        let source = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
+        let mut deepest = 0usize;
+        let mut open = 0usize;
+        for event in NotationEvents::new(source.chars()) {
+            match event.unwrap() {
+                Event::Open { .. } => {
+                    open += 1;
+                    deepest = deepest.max(open);
+                }
+                Event::Close { .. } => open -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!((deepest, open), (depth, 0));
+    }
+}
+
 mod streaming {
     use std::cell::Cell;
     use std::collections::VecDeque;

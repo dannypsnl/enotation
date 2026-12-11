@@ -4,7 +4,7 @@ use std::ops::Range;
 use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spanned<T> {
     pub span: Span,
     pub value: T,
@@ -40,6 +40,40 @@ pub enum ENotation {
         kind: QuoteKind,
         notation: Box<Spanned<ENotation>>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scalar {
+    Boolean(bool),
+    Character(char),
+    Integer(BigInt),
+    Rational {
+        numerator: BigInt,
+        denominator: BigUint,
+    },
+    Float(FloatLiteral),
+    String(String),
+    Identifier(String),
+}
+
+impl From<Scalar> for ENotation {
+    fn from(scalar: Scalar) -> Self {
+        match scalar {
+            Scalar::Boolean(boolean) => ENotation::Boolean(boolean),
+            Scalar::Character(character) => ENotation::Character(character),
+            Scalar::Integer(integer) => ENotation::Integer(integer),
+            Scalar::Rational {
+                numerator,
+                denominator,
+            } => ENotation::Rational {
+                numerator,
+                denominator,
+            },
+            Scalar::Float(float) => ENotation::Float(float),
+            Scalar::String(string) => ENotation::String(string),
+            Scalar::Identifier(name) => ENotation::Identifier(name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
