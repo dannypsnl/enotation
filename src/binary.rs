@@ -282,11 +282,11 @@ impl ByteSource for SliceBytes<'_> {
     }
 }
 
-struct ReaderBytes<'reader, Reader> {
-    reader: &'reader mut Reader,
+struct ReaderBytes<Reader> {
+    reader: Reader,
 }
 
-impl<Reader: Read> ByteSource for ReaderBytes<'_, Reader> {
+impl<Reader: Read> ByteSource for ReaderBytes<Reader> {
     fn next_byte(&mut self) -> io::Result<Option<u8>> {
         let mut buffer = [0u8];
         loop {
@@ -336,6 +336,14 @@ impl<Source: ByteSource> Decoder<Source> {
         BinaryDecodeError {
             offset: self.offset,
             kind: BinaryDecodeErrorKind::InputOutput(error),
+        }
+    }
+
+    fn next_value(&mut self) -> Result<Option<Value>, BinaryDecodeError> {
+        let tag_offset = self.offset;
+        match self.optional_byte()? {
+            None => Ok(None),
+            Some(tag) => self.value_with_tag(tag, tag_offset).map(Some),
         }
     }
 
@@ -611,9 +619,34 @@ pub fn decode_values(bytes: &[u8]) -> Result<Vec<Value>, BinaryDecodeError> {
 }
 
 pub fn read_value<Reader: Read>(reader: &mut Reader) -> Result<Option<Value>, BinaryDecodeError> {
-    let mut decoder = Decoder::new(ReaderBytes { reader });
-    match decoder.optional_byte()? {
-        None => Ok(None),
-        Some(tag) => decoder.value_with_tag(tag, 0).map(Some),
+    Decoder::new(ReaderBytes { reader }).next_value()
+}
+
+pub struct ValueStream<Reader> {
+    decoder: Decoder<ReaderBytes<Reader>>,
+    finished: bool,
+}
+
+impl<Reader: Read> ValueStream<Reader> {
+    pub fn new(reader: Reader) -> Self {
+        Self {
+            decoder: Decoder::new(ReaderBytes { reader }),
+            finished: false,
+        }
+    }
+}
+
+impl<Reader: Read> Iterator for ValueStream<Reader> {
+    type Item = Result<Value, BinaryDecodeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let result = self.decoder.next_value().transpose();
+        if !matches!(result, Some(Ok(_))) {
+            self.finished = true;
+        }
+        result
     }
 }

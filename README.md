@@ -48,7 +48,7 @@ The encoding is of values, not of how they were written: equal values encode to 
 - One tag byte per kind. Lengths are minimal unsigned LEB128. Integers are minimal big-endian two's complement.
 - `1.50` = `1.5`, `-0.0` = `0.0`, `10/20` = `1/2`, `4/2` = `2`, `(a)` = `[a]`.
 - Set elements are deduplicated and sorted by their encodings. Object keys are sorted.
-- Every value is self-delimiting, so a file is its values concatenated.
+- Every value is self-delimiting, so a file is its values concatenated, and `ValueStream` reads them from a reader one at a time.
 - The decoder rejects anything non-canonical and nesting deeper than 128.
 
 | Tag | Kind | Body |

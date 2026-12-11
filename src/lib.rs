@@ -6,8 +6,8 @@ pub mod syntax;
 pub mod value;
 
 pub use binary::{
-    BinaryDecodeError, BinaryDecodeErrorKind, decode_value, decode_values, encode_value,
-    encode_values, read_value, write_value,
+    BinaryDecodeError, BinaryDecodeErrorKind, ValueStream, decode_value, decode_values,
+    encode_value, encode_values, read_value, write_value,
 };
 pub use line_index::{ColumnUnit, LineIndex, SourcePosition};
 pub use parser::{ParseError, parse_notation, parse_notations};

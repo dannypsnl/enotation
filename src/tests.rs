@@ -644,8 +644,8 @@ mod binary_encoding {
     use insta::assert_snapshot;
 
     use crate::{
-        BinaryDecodeErrorKind, ENotation, Value, decode_value, decode_values, encode_value,
-        encode_values, parse_notations, read_value,
+        BinaryDecodeErrorKind, ENotation, Value, ValueStream, decode_value, decode_values,
+        encode_value, encode_values, parse_notations, read_value,
     };
 
     use super::value;
@@ -894,5 +894,24 @@ mod binary_encoding {
             BinaryDecodeErrorKind::UnexpectedEndOfInput
         ));
         assert_eq!(error.offset, 3);
+    }
+
+    #[test]
+    fn value_stream_yields_each_value_then_stops_at_an_error() {
+        let mut bytes = encode_values(&values("1 (a)"));
+        bytes.extend_from_slice(&[0x0B, 0x02, 0x01]);
+        let mut stream = ValueStream::new(Cursor::new(bytes));
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "1");
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "(a)");
+        let error = stream.next().unwrap().unwrap_err();
+        assert!(matches!(
+            error.kind,
+            BinaryDecodeErrorKind::UnexpectedEndOfInput
+        ));
+        assert_eq!(error.offset, 11);
+        assert!(stream.next().is_none());
+
+        let empty = ValueStream::new(Cursor::new(Vec::new()));
+        assert_eq!(empty.count(), 0);
     }
 }
