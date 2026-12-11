@@ -506,6 +506,19 @@ pub(crate) fn quoted_identifier<Source: CharacterSource>(
     Ok(name)
 }
 
+pub(crate) fn keyword<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Scalar> {
+    expect_text("#:")(input)?;
+    let start = input.position();
+    let name = input.advance_while(is_atom_character);
+    if name.is_empty() {
+        return input.error_at(start, "expected a keyword name after `#:`");
+    }
+    if !is_plain_identifier(&name) {
+        return input.error_at(start, format!("keyword name `{name}` is not an identifier"));
+    }
+    Ok(Scalar::Keyword(name))
+}
+
 pub(crate) fn is_tag_name(name: &str) -> bool {
     is_plain_identifier(name)
         && name

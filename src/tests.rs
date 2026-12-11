@@ -353,6 +353,19 @@ fn parse_syntaxing() {
 }
 
 #[test]
+fn parse_keyword() {
+    assert_snapshot!(notation("(struct point (x y) #:mutable #:guard check)"), @"(struct point (x y) #:mutable #:guard check)");
+    assert_snapshot!(notation("#:set!"), @"#:set!");
+    assert!(matches!(unspanned("#:size"), ENotation::Keyword(name) if name == "size"));
+    assert_ne!(value("#:size"), value("size"));
+    assert_ne!(value("#:size"), value(":size"));
+    let error = |source: &str| parse_notation(source).unwrap_err().to_string();
+    assert_snapshot!(error("#: x"), @"1:3: expected a keyword name after `#:`");
+    assert_snapshot!(error("#:1"), @"1:3: keyword name `1` is not an identifier");
+    assert_snapshot!(error("#:.a"), @"1:3: keyword name `.a` is not an identifier");
+}
+
+#[test]
 fn parse_tagged() {
     assert_snapshot!(notation("#^myapp/point {x : 1, y : 2}"), @"#^myapp/point {x : 1, y : 2}");
     assert_snapshot!(notation("#^a/b\"s\""), @r#"#^a/b "s""#);
@@ -974,6 +987,7 @@ mod binary_encoding {
             [0x0B, 0x02, 0x06, 0x01, 0x01, 0x0A, 0x01, 0x61]
         );
         assert_eq!(encode("#,@a"), [0x17, 0x0A, 0x01, 0x61]);
+        assert_eq!(encode("#:a"), [0x18, 0x01, 0x61]);
         assert_eq!(
             encode("#^a/b 1"),
             [0x0F, 0x03, 0x61, 0x2F, 0x62, 0x06, 0x01, 0x01]
@@ -1014,6 +1028,7 @@ mod binary_encoding {
             ("#(1)", "(1)"),
             ("#{1}", "(1)"),
             ("#\\a", "\"a\""),
+            ("#:a", "a"),
             ("#^a/b x", "#^a/c x"),
             ("#^a/b x", "'x"),
             ("+inf.0", "-inf.0"),
@@ -1025,8 +1040,8 @@ mod binary_encoding {
     #[test]
     fn decodes_back_to_canonical_text() {
         assert_snapshot!(
-            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #^p/q [1.50] 123456789012345678901234567890)"#),
-            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) 123456789012345678901234567890)"#
+            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #^p/q [1.50] #:k 123456789012345678901234567890)"#),
+            @r#"(a (b) #(1 2) #{1 2 3} {a : 2, b : 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) #:k 123456789012345678901234567890)"#
         );
     }
 
@@ -1146,6 +1161,10 @@ mod binary_encoding {
                 matches!(kind, UnexpectedEndOfInput)
             }),
             (&too_deep, 256, |kind| matches!(kind, NestingTooDeep)),
+            (&[0x18, 0x01, 0x31], 1, |kind| {
+                matches!(kind, InvalidKeywordName)
+            }),
+            (&[0x18, 0x00], 1, |kind| matches!(kind, InvalidKeywordName)),
             (&[0x0F, 0x01, 0x61, 0x01], 1, |kind| {
                 matches!(kind, InvalidTagName)
             }),

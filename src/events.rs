@@ -3,7 +3,8 @@ use std::io::{self, BufRead};
 use crate::line_index::LineIndex;
 use crate::parser::{
     Input, ParseResult, atom, boolean, character, describe, expect_text, is_atom_character,
-    object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string, tag_name,
+    keyword, object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string,
+    tag_name,
 };
 use crate::stream::{CharactersUntilReadError, ReaderCharacters, StreamError};
 use crate::syntax::{Delimiter, QuoteKind, Scalar, Spanned};
@@ -314,6 +315,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 Some('\\') => self.scalar(run, algebra, character),
                 Some('%') => self.scalar(run, algebra, atom),
                 Some('^') => self.open_tagged(run, algebra),
+                Some(':') => self.scalar(run, algebra, keyword),
                 _ => self.scalar(run, algebra, boolean),
             },
             Some(start) if is_atom_character(start) => self.scalar(run, algebra, atom),

@@ -22,6 +22,7 @@ pub enum Value {
     NotANumber,
     String(String),
     Identifier(String),
+    Keyword(String),
     List(Values),
     Vector(Values),
     Set(ValueSet),
@@ -329,6 +330,7 @@ fn convert(notation: &Spanned<ENotation>) -> Result<Converted<'_>, ValueError> {
         ENotation::Float(FloatLiteral::NotANumber) => Value::NotANumber,
         ENotation::String(string) => Value::String(string.clone()),
         ENotation::Identifier(name) => Value::Identifier(name.clone()),
+        ENotation::Keyword(name) => Value::Keyword(name.clone()),
         ENotation::List { elements, .. } => {
             return Ok(Converted::Frame(ValueFrame::sequence(
                 SequenceKind::List,
@@ -436,6 +438,7 @@ impl Display for Value {
             Value::NotANumber => write!(formatter, "+nan.0"),
             Value::String(string) => write_string(formatter, string),
             Value::Identifier(name) => write_identifier(formatter, name),
+            Value::Keyword(name) => write!(formatter, "#:{name}"),
             Value::List(elements) => {
                 pieces.sequence(elements.iter(), ')');
                 write!(formatter, "(")

@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
-use crate::parser::is_tag_name;
+use crate::parser::{is_plain_identifier, is_tag_name};
 use crate::syntax::QuoteKind;
 use crate::value::{Decimal, Prefix, Rational, Value, greatest_common_divisor};
 
@@ -26,6 +26,7 @@ const TAG_SET: u8 = 0x0D;
 const TAG_OBJECT: u8 = 0x0E;
 const TAG_TAGGED: u8 = 0x0F;
 const TAG_FIRST_QUOTED: u8 = 0x10;
+const TAG_KEYWORD: u8 = 0x18;
 
 const QUOTE_KINDS_IN_TAG_ORDER: [QuoteKind; 8] = [
     QuoteKind::Quote,
@@ -62,6 +63,7 @@ pub enum BinaryDecodeErrorKind {
     TrailingBytes,
     NestingTooDeep,
     InvalidTagName,
+    InvalidKeywordName,
     InputOutput(io::Error),
 }
 
@@ -93,6 +95,9 @@ impl Display for BinaryDecodeError {
                 write!(formatter, "character is not a Unicode scalar value")
             }
             BinaryDecodeErrorKind::InvalidUtf8 => write!(formatter, "text is not valid UTF-8"),
+            BinaryDecodeErrorKind::InvalidKeywordName => {
+                write!(formatter, "keyword name is not an identifier")
+            }
             BinaryDecodeErrorKind::InvalidTagName => {
                 write!(formatter, "tag name is not of the form prefix/name")
             }
@@ -262,6 +267,10 @@ fn encode_into(root: &Value, output: &mut Vec<u8>) {
             }
             Value::Identifier(name) => {
                 output.push(TAG_IDENTIFIER);
+                write_text(output, name);
+            }
+            Value::Keyword(name) => {
+                output.push(TAG_KEYWORD);
                 write_text(output, name);
             }
             Value::List(elements) | Value::Vector(elements) => {
@@ -700,6 +709,14 @@ impl<Source: ByteSource> Decoder<Source> {
             TAG_DECIMAL => Decoded::Value(self.decimal(tag_offset)?),
             TAG_STRING => Decoded::Value(Value::String(self.text()?)),
             TAG_IDENTIFIER => Decoded::Value(Value::Identifier(self.text()?)),
+            TAG_KEYWORD => {
+                let name_offset = self.offset;
+                let name = self.text()?;
+                if !is_plain_identifier(&name) {
+                    return self.fail(name_offset, BinaryDecodeErrorKind::InvalidKeywordName);
+                }
+                Decoded::Value(Value::Keyword(name))
+            }
             TAG_LIST | TAG_VECTOR => {
                 let count = self.element_count()?;
                 Decoded::Frame(DecodeFrame::Sequence {

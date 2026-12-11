@@ -19,6 +19,7 @@ This project provides an extended s-notation (or s-expression), so called "esn".
 | special float | `+inf.0` `-inf.0` `+nan.0` |
 | string | `"tab\there"`, escapes `\" \\ \n \t \r \0 \u{1F600}` |
 | identifier | `define` `->` `set!` `#%app` `5a` `\|with spaces\|` |
+| keyword | `#:mutable` `#:size`, distinct from the identifier `size` |
 
 A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise.
 
@@ -68,6 +69,7 @@ The encoding is of values, not of how they were written: equal values encode to 
 | `0E` | object | count, then key (length, UTF-8) and value per entry |
 | `0F` | tagged | tag name (length, UTF-8), the tagged value |
 | `10`–`17` | `'` `` ` `` `,` `,@` `#'` `` #` `` `#,` `#,@` | the quoted value |
+| `18` | keyword | length, UTF-8 |
 
 ## Examples
 

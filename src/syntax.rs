@@ -24,6 +24,7 @@ pub enum ENotation {
     Float(FloatLiteral),
     String(String),
     Identifier(String),
+    Keyword(String),
     List {
         delimiter: Delimiter,
         elements: Notations,
@@ -60,6 +61,7 @@ pub enum Scalar {
     Float(FloatLiteral),
     String(String),
     Identifier(String),
+    Keyword(String),
 }
 
 impl From<Scalar> for ENotation {
@@ -78,6 +80,7 @@ impl From<Scalar> for ENotation {
             Scalar::Float(float) => ENotation::Float(float),
             Scalar::String(string) => ENotation::String(string),
             Scalar::Identifier(name) => ENotation::Identifier(name),
+            Scalar::Keyword(name) => ENotation::Keyword(name),
         }
     }
 }
@@ -346,6 +349,7 @@ impl Display for ENotation {
                 ENotation::Float(float) => write!(formatter, "{float}"),
                 ENotation::String(string) => write_string(formatter, string),
                 ENotation::Identifier(name) => write_identifier(formatter, name),
+                ENotation::Keyword(name) => write!(formatter, "#:{name}"),
                 ENotation::List {
                     delimiter,
                     elements,
