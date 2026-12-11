@@ -1,12 +1,10 @@
-use crate::{ENotation, Rule, SetDebugFileName};
-use pest_ast::FromPest;
+use crate::{ENotation, SetDebugFileName};
 use std::fmt::Display;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::quoting))]
+#[derive(Debug, Clone)]
 pub enum Quoting {
     Quote(Quote),
     QuasiQuote(QuasiQuote),
@@ -20,13 +18,14 @@ impl SetDebugFileName for Quoting {
             Quoting::Quote(quote) => quote.set_debug_file_name(file_name),
             Quoting::QuasiQuote(quasi_quote) => quasi_quote.set_debug_file_name(file_name),
             Quoting::Unquote(unquote) => unquote.set_debug_file_name(file_name),
-            Quoting::UnquoteSplicing(unquote_splicing) => unquote_splicing.set_debug_file_name(file_name),
+            Quoting::UnquoteSplicing(unquote_splicing) => {
+                unquote_splicing.set_debug_file_name(file_name)
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::quote))]
+#[derive(Debug, Clone)]
 pub struct Quote {
     pub value: Box<ENotation>,
 }
@@ -37,8 +36,7 @@ impl SetDebugFileName for Quote {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::quasiquote))]
+#[derive(Debug, Clone)]
 pub struct QuasiQuote {
     pub value: Box<ENotation>,
 }
@@ -49,8 +47,7 @@ impl SetDebugFileName for QuasiQuote {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::unquote))]
+#[derive(Debug, Clone)]
 pub struct Unquote {
     pub value: Box<ENotation>,
 }
@@ -61,8 +58,7 @@ impl SetDebugFileName for Unquote {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::unquote_splicing))]
+#[derive(Debug, Clone)]
 pub struct UnquoteSplicing {
     pub value: Box<ENotation>,
 }

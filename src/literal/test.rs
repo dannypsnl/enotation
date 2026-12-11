@@ -1,42 +1,30 @@
-use from_pest::FromPest;
-use pest::Parser;
-
-use crate::{ENotationParser, Rule};
-
 use super::*;
+use crate::parser::{self, complete};
 use insta::{assert_debug_snapshot, assert_snapshot};
 
 fn boolean(input: &str) -> Boolean {
-    let mut output = ENotationParser::parse(Rule::boolean, input).unwrap();
-    Boolean::from_pest(&mut output).unwrap()
+    complete(input, parser::boolean).unwrap()
 }
 fn integer(input: &str) -> Integer {
-    let mut output = ENotationParser::parse(Rule::int, input).unwrap();
-    Integer::from_pest(&mut output).unwrap()
+    complete(input, parser::integer).unwrap()
 }
 fn rational(input: &str) -> Rational {
-    let mut output = ENotationParser::parse(Rule::rational, input).unwrap();
-    Rational::from_pest(&mut output).unwrap()
+    complete(input, parser::rational).unwrap()
 }
 fn float(input: &str) -> Float {
-    let mut output = ENotationParser::parse(Rule::float, input).unwrap();
-    Float::from_pest(&mut output).unwrap()
+    complete(input, parser::float).unwrap()
 }
 fn char(input: &str) -> Char {
-    let mut output = ENotationParser::parse(Rule::char, input).unwrap();
-    Char::from_pest(&mut output).unwrap()
+    complete(input, parser::char_literal).unwrap()
 }
 fn identifier(input: &str) -> Identifier {
-    let mut output = ENotationParser::parse(Rule::identifier, input).unwrap();
-    Identifier::from_pest(&mut output).unwrap()
+    complete(input, parser::identifier).unwrap()
 }
 fn string(input: &str) -> String_ {
-    let mut output = ENotationParser::parse(Rule::string, input).unwrap();
-    String_::from_pest(&mut output).unwrap()
+    complete(input, parser::string).unwrap()
 }
 fn literal(input: &str) -> Literal {
-    let mut output = ENotationParser::parse(Rule::literal, input).unwrap();
-    Literal::from_pest(&mut output).unwrap()
+    complete(input, parser::literal).unwrap()
 }
 
 #[test]
@@ -96,24 +84,60 @@ fn parse_identifier() {
 
 #[test]
 fn invalid_identifier() {
-    assert_debug_snapshot!(ENotationParser::parse(Rule::identifier, ".").is_err(), @"true");
-    assert_debug_snapshot!(ENotationParser::parse(Rule::identifier, "#abc").is_err(), @"true");
-    assert_debug_snapshot!(ENotationParser::parse(Rule::identifier, "{}").is_err(), @"true");
-    assert_debug_snapshot!(ENotationParser::parse(Rule::identifier, "`").is_err(), @"true");
-    // string should fail
-    assert_debug_snapshot!(ENotationParser::parse(Rule::identifier, r#""abc""#).is_err(), @"true");
+    assert!(complete(".", parser::identifier).is_err());
+    assert!(complete("#abc", parser::identifier).is_err());
+    assert!(complete("{}", parser::identifier).is_err());
+    assert!(complete("`", parser::identifier).is_err());
+    assert!(complete(r#""abc""#, parser::identifier).is_err());
+    assert!(complete("789", parser::identifier).is_err());
 }
 
 #[test]
-#[should_panic]
-fn invalid_identifier_that_an_integer() {
-    let mut output = ENotationParser::parse(Rule::identifier, "789").unwrap();
-    Identifier::from_pest(&mut output).unwrap();
+fn parse_number_or_identifier_by_longest_match() {
+    assert_debug_snapshot!(literal("5a"), @r#"
+    Identifier(
+        Identifier {
+            name: "5a",
+        },
+    )
+    "#);
+    assert_snapshot!(literal("-"), @"-");
+    assert_snapshot!(literal("->"), @"->");
+    assert_snapshot!(literal("1."), @"1.");
+    assert_snapshot!(literal("1_000"), @"1000");
+    assert_snapshot!(literal("1_0/2_0"), @"10/20");
+    assert_snapshot!(literal("-.5"), @"-0.5");
+    assert!(complete("99999999999999999999", parser::literal).is_err());
 }
 
 #[test]
 fn parse_string() {
-    assert_snapshot!(string("\"abc\""), @"\"abc\"");
+    assert_snapshot!(string(r#""abc""#), @r#""abc""#);
+    assert_snapshot!(string(r#""""#), @r#""""#);
+    assert_snapshot!(string(r#""hello, world 123!""#), @r#""hello, world 123!""#);
+    assert_snapshot!(string(r#""世界 😇""#), @r#""世界 😇""#);
+    assert_snapshot!(string(r#""a\"b\\c\nd\te""#), @r#""a\"b\\c\nd\te""#);
+    assert_eq!(string(r#""a\"b\\c\nd""#).value, "a\"b\\c\nd");
+    assert_eq!(string("\"multi\nline\"").value, "multi\nline");
+    assert_eq!(string(r#""'quoted'""#).value, "'quoted'");
+    assert_eq!(
+        string(r#""(1 2) ; not a comment""#).value,
+        "(1 2) ; not a comment"
+    );
+}
+
+#[test]
+fn invalid_string() {
+    assert!(complete(r#""abc"#, parser::string).is_err());
+    assert!(complete(r#""a\qb""#, parser::string).is_err());
+    assert!(complete(r#""abc\""#, parser::string).is_err());
+}
+
+#[test]
+fn parse_char_by_longest_match() {
+    assert_snapshot!(char("#\\("), @r"#\(");
+    assert_snapshot!(char("#\\space"), @r"#\space");
+    assert!(complete("#\\nope", parser::char_literal).is_err());
 }
 
 #[test]
@@ -124,4 +148,5 @@ fn parse_literal() {
     assert_snapshot!(literal("1.23"), @"1.23");
     assert_snapshot!(literal("#\\c"), @"#\\c");
     assert_snapshot!(literal("\"abc\""), @"\"abc\"");
+    assert_snapshot!(literal("\"a b\""), @"\"a b\"");
 }

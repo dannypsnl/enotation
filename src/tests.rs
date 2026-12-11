@@ -1,17 +1,13 @@
-use crate::{EFile, ENotation, ENotationParser, Rule};
-use from_pest::FromPest;
-use pest::Parser;
+use crate::{parse_file, parse_notation, EFile, ENotation};
 
 use insta::*;
 
 fn notation(input: &str) -> ENotation {
-    let mut output = ENotationParser::parse(Rule::notation, input).unwrap();
-    ENotation::from_pest(&mut output).unwrap()
+    parse_notation(input).unwrap()
 }
 fn all(input: &str) -> EFile {
-    let mut output = ENotationParser::parse(Rule::file, input).unwrap();
-    match EFile::from_pest(&mut output) {
-        Ok(f) => return f,
+    match parse_file(input) {
+        Ok(f) => f,
         Err(err) => panic!("{}", err),
     }
 }
@@ -48,16 +44,42 @@ fn parse_all() {
 
 #[test]
 fn parse_comment() {
-    let output = ENotationParser::parse(Rule::COMMENT, "; this is a comment")
-        .unwrap()
-        .peek();
-    assert_debug_snapshot!(output, @"None");
+    assert_snapshot!(all("; this is a comment"), @"");
+    assert_snapshot!(all("#;1"), @"");
+    assert_snapshot!(all("#;(1 2 3) 4"), @"4");
+    assert_snapshot!(all("(1 #; 2 3)"), @"(1 3)");
+}
 
-    let output = ENotationParser::parse(Rule::COMMENT, "#;1").unwrap().peek();
-    assert_debug_snapshot!(output, @"None");
+#[test]
+fn parse_strings_in_notation() {
+    assert_snapshot!(notation(r#"(display "hello, world!\n")"#), @r#"(display "hello, world!\n")"#);
+    assert_snapshot!(all(r#"(f ";" "a)") ; done"#), @r#"(f ";" "a)")"#);
+}
 
-    // let output = ENotationParser::parse(Rule::COMMENT, "#;(1 2 3)")
-    //     .unwrap()
-    //     .peek();
-    // assert_debug_snapshot!(output, @"None");
+#[test]
+fn parse_unquote_splicing() {
+    assert_debug_snapshot!(matches!(
+        notation(",@b").body,
+        crate::ENotationBody::Quoting(crate::quoting::Quoting::UnquoteSplicing(_))
+    ), @"true");
+}
+
+#[test]
+fn span_tracks_line_and_column() {
+    let file = all("\n  (a\n   \"b\")");
+    let span = &file.notations[0].span;
+    assert_eq!(
+        (span.start_line, span.start_col, span.start_offset),
+        (2, 3, 3)
+    );
+    assert_eq!((span.end_line, span.end_col), (3, 8));
+    assert_eq!(span.span, "(a\n   \"b\")");
+}
+
+#[test]
+fn report_error_position() {
+    let err = parse_file("(1 2\n  \"oops").unwrap_err();
+    assert_eq!((err.line, err.col), (2, 8));
+    assert!(parse_file("(1 2").is_err());
+    assert!(parse_file(")").is_err());
 }

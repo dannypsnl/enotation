@@ -1,23 +1,18 @@
 use std::fmt::Display;
 
-use pest_ast::FromPest;
+use crate::{ENotation, SetDebugFileName};
 
-use crate::{ENotation, Rule, SetDebugFileName};
-
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::paren_vector))]
+#[derive(Debug, Clone)]
 pub struct PVector {
     pub elems: Vec<ENotation>,
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::bracket_vector))]
+#[derive(Debug, Clone)]
 pub struct BVector {
     pub elems: Vec<ENotation>,
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::vector))]
+#[derive(Debug, Clone)]
 pub enum Vector {
     PV(PVector),
     BV(BVector),

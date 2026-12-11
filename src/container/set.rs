@@ -1,11 +1,8 @@
 use std::fmt::Display;
 
-use pest_ast::FromPest;
+use crate::{ENotation, SetDebugFileName};
 
-use crate::{ENotation, Rule, SetDebugFileName};
-
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::set))]
+#[derive(Debug, Clone)]
 pub struct Set {
     pub elems: Vec<ENotation>,
 }

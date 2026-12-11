@@ -1,5 +1,6 @@
 pub mod container;
 pub mod literal;
+pub mod parser;
 pub mod quoting;
 pub mod syntaxing;
 
@@ -7,27 +8,20 @@ use std::fmt::Display;
 
 use container::Container;
 use literal::Literal;
-use pest_ast::FromPest;
-use pest_derive::Parser;
 use quoting::Quoting;
 use serde::{Deserialize, Serialize};
 use syntaxing::Syntaxing;
 
+pub use parser::{parse_file, parse_notation, ParseError};
+
 #[cfg(test)]
 mod tests;
-
 
 pub trait SetDebugFileName {
     fn set_debug_file_name(&mut self, file_name: &str);
 }
 
-
-#[derive(Parser)]
-#[grammar = "notation.pest"]
-pub struct ENotationParser;
-
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::notation_))]
+#[derive(Debug, Clone)]
 pub enum ENotationBody {
     Literal(Literal),
     Container(Container),
@@ -46,10 +40,8 @@ impl SetDebugFileName for ENotationBody {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::notation))]
+#[derive(Debug, Clone)]
 pub struct ENotation {
-    #[pest_ast(outer(with(DiagnosticSpan::from_pest_span)))]
     pub span: DiagnosticSpan,
     pub body: ENotationBody,
 }
@@ -61,11 +53,9 @@ impl SetDebugFileName for ENotation {
     }
 }
 
-#[derive(Debug, FromPest)]
-#[pest_ast(rule(Rule::file))]
+#[derive(Debug, Clone)]
 pub struct EFile {
     pub notations: Vec<ENotation>,
-    _eoi: Eoi,
 }
 
 impl SetDebugFileName for EFile {
@@ -76,12 +66,7 @@ impl SetDebugFileName for EFile {
     }
 }
 
-#[derive(Debug, FromPest)]
-#[pest_ast(rule(Rule::EOI))]
-struct Eoi {}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DiagnosticSpan {
     pub start_line: usize,
     pub start_col: usize,
@@ -93,27 +78,6 @@ pub struct DiagnosticSpan {
 
     pub span: String,
     pub file: Option<String>,
-}
-
-
-impl DiagnosticSpan {
-    pub fn from_pest_span(span: pest::Span<'_>) -> Self {
-        let (start_line, start_col) = span.start_pos().line_col();
-        let (end_line, end_col) = span.end_pos().line_col();
-        let start_offset = span.start();
-        let end_offset = span.end();
-        let source = span.as_str().to_string();
-        Self {
-            start_line,
-            start_col,
-            start_offset,
-            end_line,
-            end_col,
-            end_offset,
-            span: source,
-            file: None,
-        }
-    }
 }
 
 impl Display for EFile {

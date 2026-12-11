@@ -1,12 +1,10 @@
-use crate::{ENotation, Rule, SetDebugFileName};
-use pest_ast::FromPest;
+use crate::{ENotation, SetDebugFileName};
 use std::fmt::Display;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::syntax))]
+#[derive(Debug, Clone)]
 pub struct Syntax {
     pub value: Box<ENotation>,
 }
@@ -17,8 +15,7 @@ impl SetDebugFileName for Syntax {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::quasisyntax))]
+#[derive(Debug, Clone)]
 pub struct QuasiSyntax {
     pub value: Box<ENotation>,
 }
@@ -29,8 +26,7 @@ impl SetDebugFileName for QuasiSyntax {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::unsyntax))]
+#[derive(Debug, Clone)]
 pub struct Unsyntax {
     pub value: Box<ENotation>,
 }
@@ -41,8 +37,7 @@ impl SetDebugFileName for Unsyntax {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::unsyntax_splicing))]
+#[derive(Debug, Clone)]
 pub struct UnsyntaxSplicing {
     pub value: Box<ENotation>,
 }
@@ -53,8 +48,7 @@ impl SetDebugFileName for UnsyntaxSplicing {
     }
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::syntaxing))]
+#[derive(Debug, Clone)]
 pub enum Syntaxing {
     Syntax(Syntax),
     QuasiSyntax(QuasiSyntax),

@@ -1,17 +1,13 @@
-use from_pest::FromPest;
 use insta::assert_snapshot;
-use pest::Parser;
 
 use super::{QuasiSyntax, Syntax};
-use crate::{ENotationParser, Rule};
+use crate::parser::{self, complete};
 
 fn syntax(input: &str) -> Syntax {
-    let mut output = ENotationParser::parse(Rule::syntax, input).unwrap();
-    Syntax::from_pest(&mut output).unwrap()
+    complete(input, parser::syntax).unwrap()
 }
 fn quasi_syntax(input: &str) -> QuasiSyntax {
-    let mut output = ENotationParser::parse(Rule::quasisyntax, input).unwrap();
-    QuasiSyntax::from_pest(&mut output).unwrap()
+    complete(input, parser::quasisyntax).unwrap()
 }
 
 #[test]

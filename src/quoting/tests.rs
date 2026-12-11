@@ -1,17 +1,13 @@
-use from_pest::FromPest;
 use insta::assert_snapshot;
-use pest::Parser;
 
 use super::{QuasiQuote, Quote};
-use crate::{ENotationParser, Rule};
+use crate::parser::{self, complete};
 
 fn quote(input: &str) -> Quote {
-    let mut output = ENotationParser::parse(Rule::quote, input).unwrap();
-    Quote::from_pest(&mut output).unwrap()
+    complete(input, parser::quote).unwrap()
 }
 fn quasi_quote(input: &str) -> QuasiQuote {
-    let mut output = ENotationParser::parse(Rule::quasiquote, input).unwrap();
-    QuasiQuote::from_pest(&mut output).unwrap()
+    complete(input, parser::quasiquote).unwrap()
 }
 
 #[test]

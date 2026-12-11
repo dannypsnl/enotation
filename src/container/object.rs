@@ -1,25 +1,20 @@
 use std::fmt::Display;
 
-use pest_ast::FromPest;
+use crate::{literal::Identifier, ENotation, SetDebugFileName};
 
-use crate::{literal::Identifier, ENotation, Rule, SetDebugFileName};
-
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::object_pair))]
+#[derive(Debug, Clone)]
 pub struct ObjectPair {
     pub key: Identifier,
     pub value: ENotation,
 }
 
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::object))]
+#[derive(Debug, Clone)]
 pub struct Object {
     pub pairs: Vec<ObjectPair>,
 }
 
 impl SetDebugFileName for ObjectPair {
     fn set_debug_file_name(&mut self, file_name: &str) {
-        // self.key.set_debug_file_name(file_name);
         self.value.set_debug_file_name(file_name);
     }
 }

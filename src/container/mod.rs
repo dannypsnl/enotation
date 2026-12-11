@@ -17,12 +17,7 @@ use object::*;
 
 use std::fmt::Display;
 
-use pest_ast::FromPest;
-
-use crate::Rule;
-
-#[derive(Debug, Clone, FromPest)]
-#[pest_ast(rule(Rule::container))]
+#[derive(Debug, Clone)]
 pub enum Container {
     List(List),
     Vector(Vector),
