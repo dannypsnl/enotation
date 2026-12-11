@@ -1,5 +1,6 @@
 pub mod float;
 pub mod parser;
+pub mod stream;
 
 use std::fmt::{Display, Formatter, Result as FormatResult};
 use std::ops::Range;
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub use float::{Decimal, Float};
 pub use parser::{ParseError, parse_file, parse_notation};
+pub use stream::{NotationStream, StreamError};
 
 #[cfg(test)]
 mod tests;

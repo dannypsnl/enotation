@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::fmt::{Display, Formatter, Result as FormatResult};
+use std::str::Chars;
 
 use crate::float::Float;
 use crate::{Delimiter, DiagnosticSpan, EFile, ENotation, ENotationBody, ObjectEntry, QuoteKind};
@@ -21,60 +23,17 @@ impl std::error::Error for ParseError {}
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
+pub(crate) trait CharacterSource: Iterator<Item = char> {}
+impl<Source: Iterator<Item = char>> CharacterSource for Source {}
+
 #[derive(Debug, Clone, Copy)]
-struct Input<'source> {
-    source: &'source str,
+pub(crate) struct Position {
     offset: usize,
     line: usize,
     column: usize,
 }
 
-impl<'source> Input<'source> {
-    fn new(source: &'source str) -> Self {
-        Self {
-            source,
-            offset: 0,
-            line: 1,
-            column: 1,
-        }
-    }
-
-    fn remaining(&self) -> &'source str {
-        &self.source[self.offset..]
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.remaining().chars().next()
-    }
-
-    fn peek_nth(&self, index: usize) -> Option<char> {
-        self.remaining().chars().nth(index)
-    }
-
-    fn advance(&mut self) -> Option<char> {
-        let character = self.peek()?;
-        self.offset += character.len_utf8();
-        if character == '\n' {
-            self.line += 1;
-            self.column = 1;
-        } else {
-            self.column += 1;
-        }
-        Some(character)
-    }
-
-    fn advance_while(&mut self, accept: impl Fn(char) -> bool) -> &'source str {
-        let start = self.offset;
-        while self.peek().is_some_and(&accept) {
-            self.advance();
-        }
-        &self.source[start..self.offset]
-    }
-
-    fn text_since(&self, start: Input<'source>) -> &'source str {
-        &self.source[start.offset..self.offset]
-    }
-
+impl Position {
     fn error<T>(&self, message: impl Into<String>) -> ParseResult<T> {
         Err(ParseError {
             message: message.into(),
@@ -83,62 +42,135 @@ impl<'source> Input<'source> {
             column: self.column,
         })
     }
+}
 
-    fn span_since(&self, start: Input<'source>) -> DiagnosticSpan {
+pub(crate) struct Input<Source> {
+    source: Source,
+    lookahead: VecDeque<char>,
+    position: Position,
+}
+
+impl<Source: CharacterSource> Input<Source> {
+    pub(crate) fn new(source: Source) -> Self {
+        Self {
+            source,
+            lookahead: VecDeque::new(),
+            position: Position {
+                offset: 0,
+                line: 1,
+                column: 1,
+            },
+        }
+    }
+
+    pub(crate) fn source(&mut self) -> &mut Source {
+        &mut self.source
+    }
+
+    fn peek_nth(&mut self, index: usize) -> Option<char> {
+        while self.lookahead.len() <= index {
+            let next = self.source.next()?;
+            self.lookahead.push_back(next);
+        }
+        Some(self.lookahead[index])
+    }
+
+    pub(crate) fn peek(&mut self) -> Option<char> {
+        self.peek_nth(0)
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        let character = self.peek()?;
+        self.lookahead.pop_front();
+        self.position.offset += character.len_utf8();
+        if character == '\n' {
+            self.position.line += 1;
+            self.position.column = 1;
+        } else {
+            self.position.column += 1;
+        }
+        Some(character)
+    }
+
+    fn skip_while(&mut self, accept: impl Fn(char) -> bool) {
+        while self.peek().is_some_and(&accept) {
+            self.advance();
+        }
+    }
+
+    fn advance_while(&mut self, accept: impl Fn(char) -> bool) -> String {
+        let mut text = String::new();
+        while let Some(character) = self.peek().filter(|&character| accept(character)) {
+            self.advance();
+            text.push(character);
+        }
+        text
+    }
+
+    fn position(&self) -> Position {
+        self.position
+    }
+
+    fn error<T>(&self, message: impl Into<String>) -> ParseResult<T> {
+        self.position.error(message)
+    }
+
+    fn span_since(&self, start: Position) -> DiagnosticSpan {
         DiagnosticSpan {
             start_line: start.line,
             start_column: start.column,
             start_offset: start.offset,
-            end_line: self.line,
-            end_column: self.column,
-            end_offset: self.offset,
+            end_line: self.position.line,
+            end_column: self.position.column,
+            end_offset: self.position.offset,
         }
     }
 }
 
-trait Parser<'source, T>: Fn(&mut Input<'source>) -> ParseResult<T> {}
-impl<'source, T, F: Fn(&mut Input<'source>) -> ParseResult<T>> Parser<'source, T> for F {}
+trait Parser<Source, T>: Fn(&mut Input<Source>) -> ParseResult<T> {}
+impl<Source, T, F: Fn(&mut Input<Source>) -> ParseResult<T>> Parser<Source, T> for F {}
 
-fn expect_text<'source>(expected: &'static str) -> impl Parser<'source, ()> {
-    move |input: &mut Input<'source>| {
-        if input.remaining().starts_with(expected) {
-            for _ in expected.chars() {
-                input.advance();
+fn expect_text<Source: CharacterSource>(expected: &'static str) -> impl Parser<Source, ()> {
+    move |input: &mut Input<Source>| {
+        for (index, expected_character) in expected.chars().enumerate() {
+            if input.peek_nth(index) != Some(expected_character) {
+                return input.error(format!("expected `{expected}`"));
             }
-            Ok(())
-        } else {
-            input.error(format!("expected `{expected}`"))
         }
+        for _ in expected.chars() {
+            input.advance();
+        }
+        Ok(())
     }
 }
 
-fn spanned<'source, T>(
-    parser: impl Parser<'source, T>,
-) -> impl Parser<'source, (DiagnosticSpan, T)> {
-    move |input: &mut Input<'source>| {
-        let start = *input;
+fn spanned<Source: CharacterSource, T>(
+    parser: impl Parser<Source, T>,
+) -> impl Parser<Source, (DiagnosticSpan, T)> {
+    move |input: &mut Input<Source>| {
+        let start = input.position();
         let value = parser(input)?;
         Ok((input.span_since(start), value))
     }
 }
 
-fn prefixed<'source, T>(
+fn prefixed<Source: CharacterSource, T>(
     prefix: &'static str,
-    parser: impl Parser<'source, T>,
-) -> impl Parser<'source, T> {
+    parser: impl Parser<Source, T>,
+) -> impl Parser<Source, T> {
     let prefix = expect_text(prefix);
-    move |input: &mut Input<'source>| {
+    move |input: &mut Input<Source>| {
         prefix(input)?;
         skip_trivia(input)?;
         parser(input)
     }
 }
 
-fn repeat_until<'source, T>(
+fn repeat_until<Source: CharacterSource, T>(
     close: char,
-    item: impl Parser<'source, T>,
-) -> impl Parser<'source, Vec<T>> {
-    move |input: &mut Input<'source>| {
+    item: impl Parser<Source, T>,
+) -> impl Parser<Source, Vec<T>> {
+    move |input: &mut Input<Source>| {
         let mut items = Vec::new();
         loop {
             skip_trivia(input)?;
@@ -151,12 +183,12 @@ fn repeat_until<'source, T>(
     }
 }
 
-fn separated_until<'source, T>(
+fn separated_until<Source: CharacterSource, T>(
     separator: char,
     close: char,
-    item: impl Parser<'source, T>,
-) -> impl Parser<'source, Vec<T>> {
-    move |input: &mut Input<'source>| {
+    item: impl Parser<Source, T>,
+) -> impl Parser<Source, Vec<T>> {
+    move |input: &mut Input<Source>| {
         let mut items = Vec::new();
         skip_trivia(input)?;
         if input.peek() == Some(close) {
@@ -180,14 +212,14 @@ fn separated_until<'source, T>(
     }
 }
 
-fn delimited<'source, T>(
+fn delimited<Source: CharacterSource, T>(
     open: &'static str,
-    items: impl Parser<'source, Vec<T>>,
+    items: impl Parser<Source, Vec<T>>,
     close: &'static str,
-) -> impl Parser<'source, Vec<T>> {
+) -> impl Parser<Source, Vec<T>> {
     let open = expect_text(open);
     let close = expect_text(close);
-    move |input: &mut Input<'source>| {
+    move |input: &mut Input<Source>| {
         open(input)?;
         let values = items(input)?;
         close(input)?;
@@ -195,8 +227,11 @@ fn delimited<'source, T>(
     }
 }
 
-fn complete<'source, T>(source: &'source str, parser: impl Parser<'source, T>) -> ParseResult<T> {
-    let mut input = Input::new(source);
+fn complete<'source, T>(
+    source: &'source str,
+    parser: impl Parser<Chars<'source>, T>,
+) -> ParseResult<T> {
+    let mut input = Input::new(source.chars());
     skip_trivia(&mut input)?;
     let value = parser(&mut input)?;
     skip_trivia(&mut input)?;
@@ -228,16 +263,14 @@ pub(crate) fn is_plain_identifier(name: &str) -> bool {
         && matches!(classify_atom(name), AtomClass::Identifier)
 }
 
-fn skip_trivia(input: &mut Input) -> ParseResult<()> {
+pub(crate) fn skip_trivia<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<()> {
     loop {
-        match (input.peek(), input.peek_nth(1)) {
-            (Some(whitespace), _) if whitespace.is_whitespace() => {
+        match input.peek() {
+            Some(whitespace) if whitespace.is_whitespace() => {
                 input.advance();
             }
-            (Some(';'), _) => {
-                input.advance_while(|character| character != '\n');
-            }
-            (Some('#'), Some(';')) => {
+            Some(';') => input.skip_while(|character| character != '\n'),
+            Some('#') if input.peek_nth(1) == Some(';') => {
                 input.advance();
                 input.advance();
                 skip_trivia(input)?;
@@ -248,7 +281,7 @@ fn skip_trivia(input: &mut Input) -> ParseResult<()> {
     }
 }
 
-fn file(input: &mut Input) -> ParseResult<EFile> {
+fn file<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<EFile> {
     let mut notations = Vec::new();
     loop {
         skip_trivia(input)?;
@@ -259,46 +292,58 @@ fn file(input: &mut Input) -> ParseResult<EFile> {
     }
 }
 
-fn notation(input: &mut Input) -> ParseResult<ENotation> {
+pub(crate) fn notation<Source: CharacterSource>(
+    input: &mut Input<Source>,
+) -> ParseResult<ENotation> {
     let (span, body) = spanned(notation_body)(input)?;
     Ok(ENotation { span, body })
 }
 
-fn notation_body(input: &mut Input) -> ParseResult<ENotationBody> {
-    match (input.peek(), input.peek_nth(1)) {
-        (Some('('), _) => list(Delimiter::Parenthesis)(input),
-        (Some('['), _) => list(Delimiter::Bracket)(input),
-        (Some('{'), _) => object(input),
-        (Some('#'), Some('(')) => vector(Delimiter::Parenthesis)(input),
-        (Some('#'), Some('[')) => vector(Delimiter::Bracket)(input),
-        (Some('#'), Some('{')) => set(input),
-        (Some('\'' | '`' | ',' | '#'), _) if quote_kind(input).is_some() => quoted(input),
-        (Some('"'), _) => string(input),
-        (Some('|'), _) => quoted_identifier(input).map(ENotationBody::Identifier),
-        (Some('#'), Some('\\')) => character(input),
-        (Some('#'), Some('%')) => atom(input),
-        (Some('#'), _) => boolean(input),
-        (Some(start), _) if is_atom_character(start) => atom(input),
-        (Some(unexpected), _) => input.error(format!("unexpected `{unexpected}`")),
-        (None, _) => input.error("unexpected end of input"),
+fn notation_body<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+    match input.peek() {
+        Some('(') => list(Delimiter::Parenthesis)(input),
+        Some('[') => list(Delimiter::Bracket)(input),
+        Some('{') => object(input),
+        Some('\'' | '`' | ',') => quoted(input),
+        Some('"') => string(input),
+        Some('|') => quoted_identifier(input).map(ENotationBody::Identifier),
+        Some('#') => hash_notation(input),
+        Some(start) if is_atom_character(start) => atom(input),
+        Some(unexpected) => input.error(format!("unexpected `{unexpected}`")),
+        None => input.error("unexpected end of input"),
     }
 }
 
-fn quote_kind(input: &Input) -> Option<QuoteKind> {
-    match (input.peek(), input.peek_nth(1), input.peek_nth(2)) {
-        (Some('\''), _, _) => Some(QuoteKind::Quote),
-        (Some('`'), _, _) => Some(QuoteKind::Quasiquote),
-        (Some(','), Some('@'), _) => Some(QuoteKind::UnquoteSplicing),
-        (Some(','), _, _) => Some(QuoteKind::Unquote),
-        (Some('#'), Some('\''), _) => Some(QuoteKind::Syntax),
-        (Some('#'), Some('`'), _) => Some(QuoteKind::Quasisyntax),
-        (Some('#'), Some(','), Some('@')) => Some(QuoteKind::UnsyntaxSplicing),
-        (Some('#'), Some(','), _) => Some(QuoteKind::Unsyntax),
+fn hash_notation<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+    match input.peek_nth(1) {
+        Some('(') => vector(Delimiter::Parenthesis)(input),
+        Some('[') => vector(Delimiter::Bracket)(input),
+        Some('{') => set(input),
+        Some('\'' | '`' | ',') => quoted(input),
+        Some('\\') => character(input),
+        Some('%') => atom(input),
+        _ => boolean(input),
+    }
+}
+
+fn quote_kind<Source: CharacterSource>(input: &mut Input<Source>) -> Option<QuoteKind> {
+    match input.peek()? {
+        '\'' => Some(QuoteKind::Quote),
+        '`' => Some(QuoteKind::Quasiquote),
+        ',' if input.peek_nth(1) == Some('@') => Some(QuoteKind::UnquoteSplicing),
+        ',' => Some(QuoteKind::Unquote),
+        '#' => match input.peek_nth(1)? {
+            '\'' => Some(QuoteKind::Syntax),
+            '`' => Some(QuoteKind::Quasisyntax),
+            ',' if input.peek_nth(2) == Some('@') => Some(QuoteKind::UnsyntaxSplicing),
+            ',' => Some(QuoteKind::Unsyntax),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn quoted(input: &mut Input) -> ParseResult<ENotationBody> {
+fn quoted<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
     let Some(kind) = quote_kind(input) else {
         return input.error("expected a quote prefix");
     };
@@ -309,8 +354,8 @@ fn quoted(input: &mut Input) -> ParseResult<ENotationBody> {
     })
 }
 
-fn boolean(input: &mut Input) -> ParseResult<ENotationBody> {
-    let start = *input;
+fn boolean<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+    let start = input.position();
     expect_text("#")(input)?;
     let value = match input.advance() {
         Some('t') => true,
@@ -323,17 +368,17 @@ fn boolean(input: &mut Input) -> ParseResult<ENotationBody> {
     Ok(ENotationBody::Boolean(value))
 }
 
-fn character(input: &mut Input) -> ParseResult<ENotationBody> {
+fn character<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
     expect_text("#\\")(input)?;
-    let start = *input;
+    let start = input.position();
     let Some(first) = input.advance() else {
         return input.error("expected a character after `#\\`");
     };
     if !(first.is_alphabetic() && input.peek().is_some_and(char::is_alphabetic)) {
         return Ok(ENotationBody::Character(first));
     }
-    input.advance_while(char::is_alphabetic);
-    let value = match input.text_since(start) {
+    let name = format!("{first}{}", input.advance_while(char::is_alphabetic));
+    let value = match name.as_str() {
         "newline" => '\n',
         "return" => '\r',
         "space" => ' ',
@@ -343,14 +388,14 @@ fn character(input: &mut Input) -> ParseResult<ENotationBody> {
     Ok(ENotationBody::Character(value))
 }
 
-fn string(input: &mut Input) -> ParseResult<ENotationBody> {
+fn string<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
     expect_text("\"")(input)?;
     let mut value = String::new();
     loop {
         match input.advance() {
             Some('"') => return Ok(ENotationBody::String(value)),
             Some('\\') => {
-                let escape = *input;
+                let escape = input.position();
                 value.push(match input.advance() {
                     Some('"') => '"',
                     Some('\\') => '\\',
@@ -368,18 +413,18 @@ fn string(input: &mut Input) -> ParseResult<ENotationBody> {
     }
 }
 
-fn quoted_identifier(input: &mut Input) -> ParseResult<String> {
+fn quoted_identifier<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
     expect_text("|")(input)?;
     let name = input.advance_while(|character| character != '|');
     expect_text("|")(input)?;
-    Ok(name.to_string())
+    Ok(name)
 }
 
-fn identifier(input: &mut Input) -> ParseResult<String> {
+fn identifier<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
     if input.peek() == Some('|') {
         return quoted_identifier(input);
     }
-    let start = *input;
+    let start = input.position();
     match atom(input)? {
         ENotationBody::Identifier(name) => Ok(name),
         _ => start.error("expected identifier, found number"),
@@ -442,14 +487,14 @@ fn classify_atom(text: &str) -> AtomClass {
     }
 }
 
-fn atom(input: &mut Input) -> ParseResult<ENotationBody> {
-    let start = *input;
+fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
+    let start = input.position();
     let text = input.advance_while(is_atom_character);
     if text.is_empty() {
         return start.error("expected an atom");
     }
     let digits = || text.replace('_', "");
-    match classify_atom(text) {
+    match classify_atom(&text) {
         AtomClass::Integer => Ok(ENotationBody::Integer(
             digits().parse().expect("integer syntax accepted by BigInt"),
         )),
@@ -465,15 +510,15 @@ fn atom(input: &mut Input) -> ParseResult<ENotationBody> {
                     .expect("denominator syntax accepted by BigUint"),
             })
         }
-        AtomClass::Float => Ok(ENotationBody::Float(Float::from_literal_text(text))),
+        AtomClass::Float => Ok(ENotationBody::Float(Float::from_literal_text(&text))),
         AtomClass::LeadingDot => start.error(format!("identifier `{text}` cannot start with `.`")),
         AtomClass::UnknownHashSyntax => start.error(format!("unknown `#` syntax `{text}`")),
-        AtomClass::Identifier => Ok(ENotationBody::Identifier(text.to_string())),
+        AtomClass::Identifier => Ok(ENotationBody::Identifier(text)),
     }
 }
 
-fn list<'source>(delimiter: Delimiter) -> impl Parser<'source, ENotationBody> {
-    move |input: &mut Input<'source>| {
+fn list<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotationBody> {
+    move |input: &mut Input<Source>| {
         let elements = match delimiter {
             Delimiter::Parenthesis => delimited("(", repeat_until(')', notation), ")")(input)?,
             Delimiter::Bracket => delimited("[", repeat_until(']', notation), "]")(input)?,
@@ -485,8 +530,8 @@ fn list<'source>(delimiter: Delimiter) -> impl Parser<'source, ENotationBody> {
     }
 }
 
-fn vector<'source>(delimiter: Delimiter) -> impl Parser<'source, ENotationBody> {
-    move |input: &mut Input<'source>| {
+fn vector<Source: CharacterSource>(delimiter: Delimiter) -> impl Parser<Source, ENotationBody> {
+    move |input: &mut Input<Source>| {
         let elements = match delimiter {
             Delimiter::Parenthesis => delimited("#(", repeat_until(')', notation), ")")(input)?,
             Delimiter::Bracket => delimited("#[", repeat_until(']', notation), "]")(input)?,
@@ -498,17 +543,17 @@ fn vector<'source>(delimiter: Delimiter) -> impl Parser<'source, ENotationBody> 
     }
 }
 
-fn set(input: &mut Input) -> ParseResult<ENotationBody> {
+fn set<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
     let elements = delimited("#{", repeat_until('}', notation), "}")(input)?;
     Ok(ENotationBody::Set { elements })
 }
 
-fn object(input: &mut Input) -> ParseResult<ENotationBody> {
+fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENotationBody> {
     let entries = delimited("{", separated_until(',', '}', object_entry), "}")(input)?;
     Ok(ENotationBody::Object { entries })
 }
 
-fn object_entry(input: &mut Input) -> ParseResult<ObjectEntry> {
+fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ObjectEntry> {
     let key = identifier(input)?;
     skip_trivia(input)?;
     let value = prefixed(":", notation)(input)?;

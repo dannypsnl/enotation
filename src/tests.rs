@@ -364,3 +364,151 @@ fn report_error_position() {
     assert!(parse_file("(1 2").is_err());
     assert!(parse_file(")").is_err());
 }
+
+mod streaming {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::io::{self, BufRead, Read};
+    use std::rc::Rc;
+
+    use crate::{ENotation, NotationStream, StreamError};
+
+    enum Chunk {
+        Bytes(&'static [u8]),
+        Failure,
+    }
+
+    struct ChunkedReader {
+        chunks: VecDeque<Chunk>,
+        current: &'static [u8],
+        chunks_served: Rc<Cell<usize>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: Vec<Chunk>) -> (Self, Rc<Cell<usize>>) {
+            let chunks_served = Rc::new(Cell::new(0));
+            let reader = ChunkedReader {
+                chunks: chunks.into(),
+                current: &[],
+                chunks_served: chunks_served.clone(),
+            };
+            (reader, chunks_served)
+        }
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let length = available.len().min(buffer.len());
+            buffer[..length].copy_from_slice(&available[..length]);
+            self.consume(length);
+            Ok(length)
+        }
+    }
+
+    impl BufRead for ChunkedReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.current.is_empty() {
+                match self.chunks.pop_front() {
+                    Some(Chunk::Bytes(bytes)) => {
+                        self.chunks_served.set(self.chunks_served.get() + 1);
+                        self.current = bytes;
+                    }
+                    Some(Chunk::Failure) => return Err(io::Error::other("connection lost")),
+                    None => {}
+                }
+            }
+            Ok(self.current)
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.current = &self.current[amount..];
+        }
+    }
+
+    fn printed(results: Vec<Result<ENotation, StreamError>>) -> Vec<String> {
+        results
+            .into_iter()
+            .map(|result| match result {
+                Ok(notation) => notation.to_string(),
+                Err(error) => format!("error: {error}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stream_yields_each_notation() {
+        let source = "1 (a b) ; comment\n \"s\" #;skipped [x]";
+        let results = NotationStream::new(source.as_bytes()).collect();
+        assert_eq!(printed(results), ["1", "(a b)", "\"s\"", "[x]"]);
+    }
+
+    #[test]
+    fn stream_does_not_read_past_a_completed_notation() {
+        let (reader, chunks_served) =
+            ChunkedReader::new(vec![Chunk::Bytes(b"(a b)"), Chunk::Bytes(b" #{c}")]);
+        let mut stream = NotationStream::new(reader);
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "(a b)");
+        assert_eq!(chunks_served.get(), 1);
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "#{c}");
+        assert_eq!(chunks_served.get(), 2);
+        assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn stream_decodes_characters_split_across_chunks() {
+        let (reader, _) = ChunkedReader::new(vec![
+            Chunk::Bytes(b"(\xE4\xB8"),
+            Chunk::Bytes(b"\x96\xE7\x95"),
+            Chunk::Bytes(b"\x8C \"\xF0\x9F\x98\x87\")"),
+        ]);
+        let results = NotationStream::new(reader).collect();
+        assert_eq!(printed(results), ["(世界 \"😇\")"]);
+    }
+
+    #[test]
+    fn stream_spans_continue_across_notations() {
+        let source = "(a)\n  b";
+        let notations: Vec<ENotation> = NotationStream::new(source.as_bytes())
+            .map(Result::unwrap)
+            .collect();
+        let span = notations[1].span;
+        assert_eq!(
+            (span.start_line, span.start_column, span.start_offset),
+            (2, 3, 6)
+        );
+        assert_eq!(span.source_text(source), "b");
+    }
+
+    #[test]
+    fn stream_reports_invalid_utf8_and_stops() {
+        let mut stream = NotationStream::new(&b"1 (\xFF)"[..]);
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "1");
+        let Some(Err(StreamError::Read(error))) = stream.next() else {
+            panic!("expected a read error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn stream_reports_read_failure_and_stops() {
+        let (reader, _) = ChunkedReader::new(vec![Chunk::Bytes(b"x (1 "), Chunk::Failure]);
+        let results = NotationStream::new(reader).collect();
+        assert_eq!(
+            printed(results),
+            ["x", "error: read error: connection lost"]
+        );
+    }
+
+    #[test]
+    fn stream_reports_parse_error_and_stops() {
+        let mut stream = NotationStream::new("ok\n(1 2".as_bytes());
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "ok");
+        let Some(Err(StreamError::Parse(error))) = stream.next() else {
+            panic!("expected a parse error");
+        };
+        assert_eq!((error.line, error.column), (2, 5));
+        assert!(stream.next().is_none());
+    }
+}
