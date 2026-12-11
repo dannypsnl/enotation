@@ -29,9 +29,8 @@ impl std::error::Error for StreamError {
     }
 }
 
-pub(crate) struct ReaderCharacters<Reader> {
+pub struct ReaderCharacters<Reader> {
     reader: Reader,
-    read_error: Option<io::Error>,
 }
 
 impl<Reader: BufRead> ReaderCharacters<Reader> {
@@ -75,14 +74,27 @@ impl<Reader: BufRead> ReaderCharacters<Reader> {
 }
 
 impl<Reader: BufRead> Iterator for ReaderCharacters<Reader> {
+    type Item = io::Result<char>;
+
+    fn next(&mut self) -> Option<io::Result<char>> {
+        self.read_character().transpose()
+    }
+}
+
+struct CharactersUntilReadError<Source> {
+    source: Source,
+    read_error: Option<io::Error>,
+}
+
+impl<Source: Iterator<Item = io::Result<char>>> Iterator for CharactersUntilReadError<Source> {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
         if self.read_error.is_some() {
             return None;
         }
-        match self.read_character() {
-            Ok(character) => character,
+        match self.source.next()? {
+            Ok(character) => Some(character),
             Err(error) => {
                 self.read_error = Some(error);
                 None
@@ -91,16 +103,22 @@ impl<Reader: BufRead> Iterator for ReaderCharacters<Reader> {
     }
 }
 
-pub struct NotationStream<Reader> {
-    input: Input<ReaderCharacters<Reader>>,
+pub struct NotationStream<Source> {
+    input: Input<CharactersUntilReadError<Source>>,
     finished: bool,
 }
 
-impl<Reader: BufRead> NotationStream<Reader> {
+impl<Reader: BufRead> NotationStream<ReaderCharacters<Reader>> {
     pub fn new(reader: Reader) -> Self {
+        Self::from_characters(ReaderCharacters { reader })
+    }
+}
+
+impl<Source: Iterator<Item = io::Result<char>>> NotationStream<Source> {
+    pub fn from_characters(characters: impl IntoIterator<IntoIter = Source>) -> Self {
         Self {
-            input: Input::new(ReaderCharacters {
-                reader,
+            input: Input::new(CharactersUntilReadError {
+                source: characters.into_iter(),
                 read_error: None,
             }),
             finished: false,
@@ -120,7 +138,7 @@ impl<Reader: BufRead> NotationStream<Reader> {
     }
 }
 
-impl<Reader: BufRead> Iterator for NotationStream<Reader> {
+impl<Source: Iterator<Item = io::Result<char>>> Iterator for NotationStream<Source> {
     type Item = Result<ENotation, StreamError>;
 
     fn next(&mut self) -> Option<Self::Item> {

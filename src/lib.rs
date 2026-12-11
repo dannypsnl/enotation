@@ -11,7 +11,7 @@ pub use binary::{
 };
 pub use line_index::{ColumnUnit, LineIndex, SourcePosition};
 pub use parser::{ParseError, parse_notation, parse_notations};
-pub use stream::{NotationStream, StreamError};
+pub use stream::{NotationStream, ReaderCharacters, StreamError};
 pub use syntax::{
     DecimalLiteral, Delimiter, ENotation, ENotationBody, FloatLiteral, ObjectEntry, QuoteKind, Span,
 };

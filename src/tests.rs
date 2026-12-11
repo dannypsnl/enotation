@@ -594,6 +594,38 @@ mod streaming {
     }
 
     #[test]
+    fn stream_parses_any_character_iterator() {
+        let pulled = Cell::new(0);
+        let characters = "(a) (b c)\n(d"
+            .chars()
+            .inspect(|_| pulled.set(pulled.get() + 1));
+        let mut stream = NotationStream::from_characters(characters.map(Ok));
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "(a)");
+        assert_eq!(pulled.get(), 3);
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "(b c)");
+        let Some(Err(StreamError::Parse(error))) = stream.next() else {
+            panic!("expected a parse error");
+        };
+        assert_eq!(error.to_string(), "2:3: expected `)` before end of input");
+        assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn stream_reports_failure_of_a_character_source() {
+        let characters = "1 (2"
+            .chars()
+            .map(Ok)
+            .chain([Err(io::Error::other("lost"))]);
+        let mut stream = NotationStream::from_characters(characters);
+        assert_eq!(stream.next().unwrap().unwrap().to_string(), "1");
+        let Some(Err(StreamError::Read(error))) = stream.next() else {
+            panic!("expected a read error");
+        };
+        assert_eq!(error.to_string(), "lost");
+        assert!(stream.next().is_none());
+    }
+
+    #[test]
     fn stream_reports_parse_error_and_stops() {
         let mut stream = NotationStream::new("ok\n(1 2".as_bytes());
         assert_eq!(stream.next().unwrap().unwrap().to_string(), "ok");
