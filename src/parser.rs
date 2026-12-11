@@ -420,14 +420,24 @@ fn quoted_identifier<Source: CharacterSource>(input: &mut Input<Source>) -> Pars
     Ok(name)
 }
 
-fn identifier<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
-    if input.peek() == Some('|') {
-        return quoted_identifier(input);
+fn describe(found: Option<char>) -> String {
+    match found {
+        Some(character) => format!("`{character}`"),
+        None => "end of input".to_string(),
     }
+}
+
+fn object_key<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
     let start = input.position();
-    match atom(input)? {
-        ENotationBody::Identifier(name) => Ok(name),
-        _ => start.error("expected identifier, found number"),
+    match input.peek() {
+        Some('|') => quoted_identifier(input),
+        Some(first) if is_atom_character(first) => match atom(input)? {
+            ENotationBody::Identifier(name) => Ok(name),
+            number => start.error(format!(
+                "object key must be an identifier, found number `{number}`"
+            )),
+        },
+        found => start.error(format!("expected an object key, found {}", describe(found))),
     }
 }
 
@@ -554,8 +564,23 @@ fn object<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ENo
 }
 
 fn object_entry<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<ObjectEntry> {
-    let key = identifier(input)?;
+    let key = object_key(input)?;
     skip_trivia(input)?;
-    let value = prefixed(":", notation)(input)?;
+    let found = input.peek();
+    if found != Some(':') {
+        return input.error(format!(
+            "expected `:` after object key `{key}`, found {}",
+            describe(found)
+        ));
+    }
+    input.advance();
+    skip_trivia(input)?;
+    if let found @ (None | Some('}')) = input.peek() {
+        return input.error(format!(
+            "expected a value for object key `{key}`, found {}",
+            describe(found)
+        ));
+    }
+    let value = notation(input)?;
     Ok(ObjectEntry { key, value })
 }

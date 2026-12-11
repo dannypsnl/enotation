@@ -247,6 +247,47 @@ fn parse_object() {
 }
 
 #[test]
+fn object_errors_name_the_object_position() {
+    let message = |source: &str| parse_notation(source).unwrap_err().to_string();
+    assert_eq!(
+        message("{,k : 1}"),
+        "1:2: expected an object key, found `,`"
+    );
+    assert_eq!(
+        message("{a : 1,, b : 2}"),
+        "1:8: expected an object key, found `,`"
+    );
+    assert_eq!(
+        message("{1 : 2}"),
+        "1:2: object key must be an identifier, found number `1`"
+    );
+    assert_eq!(
+        message("{a 1}"),
+        "1:4: expected `:` after object key `a`, found `1`"
+    );
+    assert_eq!(
+        message("{a : }"),
+        "1:6: expected a value for object key `a`, found `}`"
+    );
+    assert_eq!(
+        message("{a :"),
+        "1:5: expected a value for object key `a`, found end of input"
+    );
+}
+
+#[test]
+fn nested_values_forget_the_object_context() {
+    let message = |source: &str| parse_notation(source).unwrap_err().to_string();
+    assert_eq!(message("{a : (b }"), "1:9: unexpected `}`");
+    assert_eq!(message("{a : '}"), "1:7: unexpected `}`");
+    assert_eq!(
+        message("{a : {,b : 1}}"),
+        "1:7: expected an object key, found `,`"
+    );
+    assert_snapshot!(notation("(a : 1, b)"), @"(a : 1 ,b)");
+}
+
+#[test]
 fn parse_quoting() {
     assert_snapshot!(notation("'(1 2 3)"), @"'(1 2 3)");
     assert_snapshot!(notation("'1"), @"'1");
