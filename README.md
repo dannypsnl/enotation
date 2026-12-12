@@ -21,7 +21,7 @@ This project provides an extended s-notation (or s-expression), so called "esn".
 | identifier | `define` `->` `set!` `#%app` `5a` `...` `\|with spaces\|` |
 | keyword | `#:mutable` `#:size`, distinct from the identifier `size` |
 
-A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise; a lone `.` is neither, as in Racket.
+A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise; a lone `.` is neither, as in Racket, and neither is a run ending in `:`, such as `name:`, which only quoting can make an identifier: `|name:|`. A lone `:` is still an identifier.
 
 ### Containers
 
@@ -32,7 +32,7 @@ A run of non-delimiter characters is a number when its whole text has a number's
 | set | `#{a b}` |
 | object (or table) | `{name: "esn", version: 4,}` |
 
-Object keys are identifiers; a trailing comma is allowed. The `:` after a key may touch it, as in `name:`, or stand apart, as in `name :`; a key that itself ends in `:` is written `|a:|`.
+Object keys are identifiers; a trailing comma is allowed. The `:` after a key may touch it, as in `name:`, or stand apart, as in `name :`; this is unambiguous because no plain identifier ends in `:`.
 
 ### Quoting
 

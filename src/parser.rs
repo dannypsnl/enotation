@@ -554,19 +554,23 @@ pub(crate) fn object_key<Source: CharacterSource>(
     let start = input.position();
     match input.peek() {
         Some('|') => Ok((quoted_identifier(input)?, false)),
-        Some(first) if is_atom_character(first) => match atom(input)? {
-            Scalar::Identifier(name) => match name.strip_suffix(':') {
-                Some(key) if !key.is_empty() => Ok((key.to_string(), true)),
-                _ => Ok((name, false)),
-            },
-            number => input.error_at(
-                start,
-                format!(
-                    "object key must be an identifier, found number `{}`",
-                    ENotation::from(number)
+        Some(first) if is_atom_character(first) => {
+            let text = input.advance_while(is_atom_character);
+            let (text, separated) = match text.strip_suffix(':') {
+                Some(key) if !key.is_empty() => (key.to_string(), true),
+                _ => (text, false),
+            };
+            match scalar_from_atom_text(input, start, text)? {
+                Scalar::Identifier(name) => Ok((name, separated)),
+                number => input.error_at(
+                    start,
+                    format!(
+                        "object key must be an identifier, found number `{}`",
+                        ENotation::from(number)
+                    ),
                 ),
-            ),
-        },
+            }
+        }
         found => input.error_at(
             start,
             format!("expected an object key, found {}", describe(found)),
@@ -650,6 +654,7 @@ enum AtomClass {
     Identifier,
     LoneDot,
     UnknownHashSyntax,
+    TrailingColon,
 }
 
 fn classify_atom(text: &str) -> AtomClass {
@@ -660,6 +665,7 @@ fn classify_atom(text: &str) -> AtomClass {
         _ if is_special_float_literal(text) => AtomClass::Float,
         _ if text == "." => AtomClass::LoneDot,
         _ if text.starts_with('#') && !text.starts_with("#%") => AtomClass::UnknownHashSyntax,
+        _ if text != ":" && text.ends_with(':') => AtomClass::TrailingColon,
         _ => AtomClass::Identifier,
     }
 }
@@ -670,6 +676,14 @@ pub(crate) fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseR
     if text.is_empty() {
         return input.error_at(start, "expected an atom");
     }
+    scalar_from_atom_text(input, start, text)
+}
+
+fn scalar_from_atom_text<Source: CharacterSource>(
+    input: &mut Input<Source>,
+    start: Position,
+    text: String,
+) -> ParseResult<Scalar> {
     let digits = || text.replace('_', "");
     match classify_atom(&text) {
         AtomClass::Integer => Ok(Scalar::Integer(
@@ -691,6 +705,9 @@ pub(crate) fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseR
         AtomClass::LoneDot => input.error_at(start, "illegal use of `.`"),
         AtomClass::UnknownHashSyntax => {
             input.error_at(start, format!("unknown `#` syntax `{text}`"))
+        }
+        AtomClass::TrailingColon => {
+            input.error_at(start, format!("identifier `{text}` cannot end with `:`"))
         }
         AtomClass::Identifier => Ok(Scalar::Identifier(text)),
     }

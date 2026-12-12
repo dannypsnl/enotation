@@ -209,6 +209,13 @@ fn invalid_identifier() {
     assert!(parse_notation("(a . b)").is_err());
     assert!(parse_notation("#abc").is_err());
     assert!(parse_notation("`").is_err());
+    assert!(parse_notation("a:").is_err());
+    assert!(parse_notation("(a: b)").is_err());
+    assert!(parse_notation("#:a:").is_err());
+    assert_snapshot!(notation("a:b"), @"a:b");
+    assert_snapshot!(notation("|a:|"), @"|a:|");
+    assert_snapshot!(notation(":"), @":");
+    assert!(parse_notation("::").is_err());
     assert!(
         matches!(unspanned("789"), ENotation::Integer(integer) if integer == BigInt::from(789))
     );
@@ -278,11 +285,14 @@ fn parse_object() {
     assert_snapshot!(notation("{a : 1, b : {c : 2, d : 3}}"), @"{a: 1, b: {c: 2, d: 3}}");
     assert_snapshot!(notation("{|x y| : 1}"), @"{|x y|: 1}");
     assert_snapshot!(notation("{a: 1, b:{c: 2}}"), @"{a: 1, b: {c: 2}}");
-    assert_snapshot!(notation("{a:: 1}"), @"{a:: 1}");
-    assert_snapshot!(notation("{|a:| : 1}"), @"{a:: 1}");
+    assert_snapshot!(notation("{|a:| : 1}"), @"{|a:|: 1}");
+    assert_snapshot!(notation("{|a:|: 1}"), @"{|a:|: 1}");
     assert!(
-        matches!(unspanned("{a:: 1}"), ENotation::Object { entries } if entries[0].key.value == "a:")
+        matches!(unspanned("{|a:|: 1}"), ENotation::Object { entries } if entries[0].key.value == "a:")
     );
+    assert!(parse_notation("{a:: 1}").is_err());
+    assert_snapshot!(notation("{:: 1}"), @"{:: 1}");
+    assert_snapshot!(notation("{: : 1}"), @"{:: 1}");
     assert!(parse_notation("{: 1}").is_err());
     assert!(parse_notation("{1 : 2}").is_err());
 }
@@ -322,6 +332,15 @@ fn object_errors_name_the_object_position() {
         message("{a:1}"),
         "1:5: expected `:` after object key `a:1`, found `}`"
     );
+    assert_eq!(
+        message("{a:: 1}"),
+        "1:2: identifier `a:` cannot end with `:`"
+    );
+    assert_eq!(
+        message("{: 1}"),
+        "1:4: expected `:` after object key `:`, found `1`"
+    );
+    assert_eq!(message("a:"), "1:1: identifier `a:` cannot end with `:`");
 }
 
 #[test]
