@@ -48,7 +48,16 @@ A `:` standing apart stays an identifier, so `(define x : i32 1)` is five elemen
 
 ### Tags
 
-`#:prefix/name notation` tags a notation, as in `#:time/instant "2026-01-01T00:00:00Z"`. Names without a prefix are reserved; the reserved tags are the quotes below.
+`#:prefix/name notation` tags a notation, as in `#:time/instant "2026-01-01T00:00:00Z"`. Names without a prefix are reserved; the reserved tags are `keyword` and the quotes below.
+
+### Keywords
+
+`#:keyword name` is a keyword: the reserved tag `keyword` over an identifier. Two forms are sugar for it, expanded while parsing:
+
+- `#:[a b]` stands for `#:keyword a #:keyword b`, spliced among the positional elements of a list, vector or set: `(struct point (x y) #:[mutable transparent] guard: check)`.
+- `#:{a b}` stands for the set `#{#:keyword a #:keyword b}`, and goes wherever a notation goes, such as the value of a label: `(f flags: #:{mutable transparent})`.
+
+Printing gathers adjacent keywords back into `#:[…]`, and a set holding only keywords into `#:{…}`.
 
 ### Quoting
 

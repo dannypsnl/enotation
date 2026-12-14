@@ -4,7 +4,8 @@ use std::fmt::{Display, Formatter, Result as FormatResult};
 use crate::events::{Container, Machine, NotationAlgebra, Run};
 use crate::line_index::{ColumnUnit, LineIndex, SourcePosition};
 use crate::syntax::{
-    DecimalLiteral, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Scalar, Span, Spanned,
+    DecimalLiteral, ENotation, FloatLiteral, KEYWORD_TAG, ObjectEntry, QuoteKind, Scalar, Span,
+    Spanned,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -546,10 +547,28 @@ pub(crate) fn quoted_identifier_or_label<Source: CharacterSource>(
 
 pub(crate) fn is_tag_name(name: &str) -> bool {
     is_plain_identifier(name)
-        && (QuoteKind::from_tag_name(name).is_some()
+        && (name == KEYWORD_TAG
+            || QuoteKind::from_tag_name(name).is_some()
             || name
                 .split_once('/')
                 .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty()))
+}
+
+pub(crate) fn keyword_name<Source: CharacterSource>(
+    input: &mut Input<Source>,
+) -> ParseResult<String> {
+    let start = input.position();
+    match input.peek() {
+        Some('|') => quoted_identifier(input),
+        Some(first) if is_atom_character(first) => {
+            let text = input.advance_while(is_atom_character);
+            if !is_plain_identifier(&text) {
+                return input.error_at(start, format!("keyword `{text}` is not an identifier"));
+            }
+            Ok(text)
+        }
+        found => input.error(format!("expected a keyword, found {}", describe(found))),
+    }
 }
 
 pub(crate) fn tag_name<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {

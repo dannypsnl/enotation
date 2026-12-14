@@ -474,6 +474,78 @@ fn parse_tagged() {
 }
 
 #[test]
+fn parse_keywords() {
+    assert_snapshot!(notation("(struct point (x y) #:[mutable transparent] guard: check)"), @"(struct point (x y) #:[mutable transparent] guard: check)");
+    assert_snapshot!(notation("(f flag: #:{t1 t2})"), @"(f flag: #:{t1 t2})");
+    assert_snapshot!(notation("(f #:[ a\n |b c| ])"), @"(f #:[a |b c|])");
+    assert_snapshot!(notation("(f #:keyword a #:keyword b)"), @"(f #:[a b])");
+    assert_snapshot!(notation("#(#:[a] 1)"), @"#(#:[a] 1)");
+    assert_snapshot!(notation("#{1 #:[a]}"), @"#{1 #:[a]}");
+    assert_snapshot!(notation("(f #;#:[a] x)"), @"(f x)");
+    assert_snapshot!(notation("(f #:[a #;b c])"), @"(f #:[a c])");
+    assert_snapshot!(notation("(f #:[])"), @"(f)");
+    assert_snapshot!(notation("#:{}"), @"#{}");
+    assert_snapshot!(notation("#:keyword a"), @"#:keyword a");
+    let ENotation::List { elements, .. } = unspanned("(f #:[a b])") else {
+        panic!("expected a list");
+    };
+    assert_eq!(elements.len(), 3);
+    let Spanned {
+        span,
+        value: ENotation::Tagged { tag, notation },
+    } = &elements[2]
+    else {
+        panic!("expected a keyword");
+    };
+    assert_eq!(*span, crate::Span { start: 8, end: 9 });
+    assert_eq!(tag.value, crate::KEYWORD_TAG);
+    assert!(matches!(&notation.value, ENotation::Identifier(name) if name == "b"));
+}
+
+#[test]
+fn keyword_errors() {
+    let error = |source: &str| parse_notation(source).unwrap_err().to_string();
+    let only_positional =
+        "`#:[…]` is allowed only among the positional elements of a list, vector or set";
+    assert_eq!(error("#:[a]"), format!("1:1: {only_positional}"));
+    assert_eq!(error("{k: #:[a]}"), format!("1:5: {only_positional}"));
+    assert_eq!(error("'#:[a]"), format!("1:2: {only_positional}"));
+    assert_eq!(error("(f a: #:[a])"), format!("1:7: {only_positional}"));
+    assert_snapshot!(error("(f a: 1 #:[m])"), @"1:9: positional element after named entry `a:`");
+    assert_snapshot!(error("(f a: 1 #:{m})"), @"1:9: positional element after named entry `a:`");
+    assert_snapshot!(error("(f #:[a 1])"), @"1:9: keyword `1` is not an identifier");
+    assert_snapshot!(error("#:{a: b}"), @"1:4: keyword `a:` is not an identifier");
+    assert_snapshot!(error("(f #:[(a)])"), @"1:7: expected a keyword, found `(`");
+    assert_snapshot!(error("(f #:[a"), @"1:8: expected `]` before end of input");
+    assert_snapshot!(error("#:{a"), @"1:5: expected `}` before end of input");
+}
+
+#[test]
+fn keywords_are_reserved_tags() {
+    assert_eq!(value("(f #:[a b])"), value("(f #:keyword a #:keyword b)"));
+    assert_eq!(value("(f #:[a b])"), value("(f #:[a] #:[b])"));
+    assert_ne!(value("(f #:[a b])"), value("(f #:[b a])"));
+    assert_ne!(value("(f #:[a])"), value("(f a)"));
+    assert_eq!(value("#:{a b}"), value("#{#:keyword a #:keyword b}"));
+    assert_eq!(value("#:{b a a}"), value("#:{a b}"));
+    assert_eq!(value("(f flag: #:{a})"), value("(f flag: #{#:keyword a})"));
+    assert_eq!(value("(f #:[a])").to_string(), "(f #:[a])");
+    assert_snapshot!(value("(f #:keyword a #:keyword b x #:[c] k: 1)").to_string(), @"(f #:[a b] x #:[c] k: 1)");
+    assert_snapshot!(value("#:{b a}").to_string(), @"#:{a b}");
+    assert_snapshot!(value("#{#:keyword a 1}").to_string(), @"#{1 #:[a]}");
+    assert_snapshot!(value("{k: #:keyword a}").to_string(), @"{k: #:keyword a}");
+    assert_snapshot!(value("(#:keyword 1)").to_string(), @"(#:keyword 1)");
+    assert_eq!(
+        value("(#:[a])"),
+        crate::Value::List {
+            elements: vec![crate::Value::keyword("a")].into(),
+            entries: Default::default(),
+        }
+    );
+    assert_eq!(value("#:keyword a").keyword_name(), Some("a"));
+}
+
+#[test]
 fn quotes_are_reserved_tags() {
     for kind in QuoteKind::ALL {
         let sugared = format!("{}x", kind.prefix());
@@ -767,6 +839,44 @@ mod events {
                 },
                 identifier("x", 6),
                 Event::Close { end: 7 },
+            ]
+        );
+    }
+
+    #[test]
+    fn keywords_desugar_into_keyword_tags() {
+        let keyword = |start: usize| Event::Open {
+            container: Container::Tagged(Spanned {
+                span: Span {
+                    start,
+                    end: start + 1,
+                },
+                value: crate::KEYWORD_TAG.to_string(),
+            }),
+            start,
+        };
+        assert_eq!(
+            events("(#:[a b]) #:{c}"),
+            [
+                Event::Open {
+                    container: Container::List(Delimiter::Parenthesis),
+                    start: 0,
+                },
+                keyword(4),
+                identifier("a", 4),
+                Event::Close { end: 5 },
+                keyword(6),
+                identifier("b", 6),
+                Event::Close { end: 7 },
+                Event::Close { end: 9 },
+                Event::Open {
+                    container: Container::Set,
+                    start: 10,
+                },
+                keyword(13),
+                identifier("c", 13),
+                Event::Close { end: 14 },
+                Event::Close { end: 15 },
             ]
         );
     }

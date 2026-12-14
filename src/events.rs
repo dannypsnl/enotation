@@ -3,11 +3,11 @@ use std::io::{self, BufRead};
 use crate::line_index::LineIndex;
 use crate::parser::{
     Atom, Input, ParseResult, Position, atom, boolean, character, describe, expect_text,
-    is_atom_character, object_key, quote_kind, quoted_identifier_or_label,
+    is_atom_character, keyword_name, object_key, quote_kind, quoted_identifier_or_label,
     skip_until_datum_comment, spanned, string, tag_name,
 };
 use crate::stream::{CharactersUntilReadError, ReaderCharacters, StreamError};
-use crate::syntax::{Delimiter, QuoteKind, Scalar, Span, Spanned};
+use crate::syntax::{Delimiter, KEYWORD_TAG, QuoteKind, Scalar, Span, Spanned};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
@@ -94,6 +94,7 @@ enum ListProgress {
 enum FrameState {
     Sequence(Sequence, ListProgress),
     Object(ObjectProgress),
+    Keywords { splice: bool },
     Prefixed,
     DatumComment,
 }
@@ -106,6 +107,7 @@ struct Frame<Partial> {
 enum Step<Output> {
     Begin,
     Resume,
+    Scalar(Spanned<Scalar>),
     Completed(Option<Output>),
     Ended,
 }
@@ -197,6 +199,14 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 self.begin(run, algebra).map(|()| None)
             }
             Step::Resume => self.resume(run, algebra).map(|()| None),
+            Step::Scalar(_) => {
+                let Step::Scalar(scalar) = std::mem::replace(&mut run.step, Step::Resume) else {
+                    unreachable!("the step is a scalar");
+                };
+                let output = self.recording().then(|| algebra.scalar(scalar));
+                run.step = Step::Completed(output);
+                Ok(None)
+            }
             Step::Completed(_) => {
                 let Step::Completed(output) = std::mem::replace(&mut run.step, Step::Resume) else {
                     unreachable!("the step was completed");
@@ -369,6 +379,59 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         )
     }
 
+    fn open_keyword_splice<Partial, Output>(
+        &mut self,
+        run: &mut Run<Partial, Output>,
+    ) -> ParseResult<()> {
+        let among_positional_elements = run
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| !matches!(frame.state, FrameState::DatumComment))
+            .is_some_and(|frame| {
+                matches!(
+                    frame.state,
+                    FrameState::Sequence(_, ListProgress::Positional)
+                )
+            });
+        if !among_positional_elements {
+            return self.input.error(
+                "`#:[…]` is allowed only among the positional elements of a list, vector or set",
+            );
+        }
+        expect_text("#:[")(&mut self.input)?;
+        run.frames.push(Frame {
+            state: FrameState::Keywords { splice: true },
+            partial: None,
+        });
+        run.step = Step::Resume;
+        Ok(())
+    }
+
+    fn keyword<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+    ) -> ParseResult<()> {
+        let start = self.input.offset();
+        let name = spanned(keyword_name)(&mut self.input)?;
+        self.push_frame(
+            run,
+            algebra,
+            FrameState::Prefixed,
+            Container::Tagged(Spanned {
+                span: name.span,
+                value: KEYWORD_TAG.to_string(),
+            }),
+            start,
+        );
+        run.step = Step::Scalar(Spanned {
+            span: name.span,
+            value: Scalar::Identifier(name.value),
+        });
+        Ok(())
+    }
+
     fn named_entries_so_far<Partial, Output>(run: &Run<Partial, Output>) -> Option<String> {
         match run.frames.last() {
             Some(Frame {
@@ -422,7 +485,17 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
                 Some('\\') => self.scalar(run, algebra, character),
                 Some('%') => self.atom(run, algebra, atom),
-                Some(':') => self.open_tagged(run, algebra),
+                Some(':') => match self.input.peek_nth(2) {
+                    Some('[') => self.open_keyword_splice(run),
+                    Some('{') => self.open(
+                        run,
+                        algebra,
+                        FrameState::Keywords { splice: false },
+                        Container::Set,
+                        "#:{",
+                    ),
+                    _ => self.open_tagged(run, algebra),
+                },
                 _ => self.scalar(run, algebra, boolean),
             },
             Some(start) if is_atom_character(start) => self.atom(run, algebra, atom),
@@ -575,6 +648,36 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                     _ => self.input.error("expected `,` or `}`"),
                 },
             },
+            FrameState::Keywords { splice } => {
+                let close = if *splice { ']' } else { '}' };
+                match self.input.peek() {
+                    Some(next) if next == close && *splice => {
+                        self.input.advance();
+                        run.frames.pop();
+                        let commented = matches!(
+                            run.frames.last(),
+                            Some(Frame {
+                                state: FrameState::DatumComment,
+                                ..
+                            })
+                        );
+                        run.step = if commented {
+                            Step::Completed(None)
+                        } else {
+                            Step::Resume
+                        };
+                        Ok(())
+                    }
+                    Some(next) if next == close => {
+                        self.close_after_peeked_closer(run, algebra);
+                        Ok(())
+                    }
+                    None => self
+                        .input
+                        .error(format!("expected `{close}` before end of input")),
+                    Some(_) => self.keyword(run, algebra),
+                }
+            }
             FrameState::Prefixed | FrameState::DatumComment => {
                 run.step = Step::Begin;
                 Ok(())
@@ -588,6 +691,20 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         algebra: &mut Algebra,
         output: Option<Algebra::Output>,
     ) -> Option<Algebra::Output> {
+        if let [
+            ..,
+            beneath,
+            Frame {
+                state: FrameState::Keywords { splice: true },
+                ..
+            },
+        ] = run.frames.as_mut_slice()
+        {
+            if let (Some(partial), Some(child)) = (&mut beneath.partial, output) {
+                algebra.give(partial, child);
+            }
+            return None;
+        }
         let Some(frame) = run.frames.last_mut() else {
             return output;
         };
@@ -596,6 +713,11 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 if let ListProgress::AwaitingValue(name) = progress {
                     *progress = ListProgress::Named(std::mem::take(name));
                 }
+                if let (Some(partial), Some(child)) = (&mut frame.partial, output) {
+                    algebra.give(partial, child);
+                }
+            }
+            FrameState::Keywords { .. } => {
                 if let (Some(partial), Some(child)) = (&mut frame.partial, output) {
                     algebra.give(partial, child);
                 }

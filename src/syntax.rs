@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::children::{BoxedNotation, Notations, ObjectEntries};
 
+pub const KEYWORD_TAG: &str = "keyword";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spanned<T> {
     pub span: Span,
@@ -204,24 +206,36 @@ pub(crate) enum Piece<'node, Node> {
     Text(&'static str),
     Closer(char),
     Key(&'node str),
+    Keywords(Vec<&'node str>),
 }
 
 pub(crate) struct Pieces<'node, Node> {
     stack: Vec<Piece<'node, Node>>,
 }
 
+impl<'node, Node> Piece<'node, Node> {
+    fn map_node<Mapped>(
+        self,
+        map: impl FnOnce(&'node Node) -> &'node Mapped,
+    ) -> Piece<'node, Mapped> {
+        match self {
+            Piece::Node(node) => Piece::Node(map(node)),
+            Piece::Text(text) => Piece::Text(text),
+            Piece::Closer(closer) => Piece::Closer(closer),
+            Piece::Key(key) => Piece::Key(key),
+            Piece::Keywords(names) => Piece::Keywords(names),
+        }
+    }
+}
+
 impl<'node, Node> Pieces<'node, Node> {
-    pub(crate) fn sequence(
-        &mut self,
-        elements: impl DoubleEndedIterator<Item = &'node Node> + ExactSizeIterator,
-        closer: char,
-    ) {
+    pub(crate) fn sequence(&mut self, elements: Vec<Piece<'node, Node>>, closer: char) {
         self.list(elements, std::iter::empty(), closer);
     }
 
     pub(crate) fn list(
         &mut self,
-        elements: impl DoubleEndedIterator<Item = &'node Node> + ExactSizeIterator,
+        elements: Vec<Piece<'node, Node>>,
         entries: impl DoubleEndedIterator<Item = (&'node str, &'node Node)> + ExactSizeIterator,
         closer: char,
     ) {
@@ -235,8 +249,8 @@ impl<'node, Node> Pieces<'node, Node> {
                 self.stack.push(Piece::Text(" "));
             }
         }
-        for (index, element) in elements.enumerate().rev() {
-            self.stack.push(Piece::Node(element));
+        for (index, element) in elements.into_iter().enumerate().rev() {
+            self.stack.push(element);
             if index > 0 {
                 self.stack.push(Piece::Text(" "));
             }
@@ -263,6 +277,33 @@ impl<'node, Node> Pieces<'node, Node> {
     }
 }
 
+pub(crate) fn grouping_keywords<'node, Node>(
+    elements: impl IntoIterator<Item = &'node Node>,
+    keyword_name: impl Fn(&'node Node) -> Option<&'node str>,
+) -> Vec<Piece<'node, Node>> {
+    let mut pieces = Vec::new();
+    for element in elements {
+        match (keyword_name(element), pieces.last_mut()) {
+            (Some(name), Some(Piece::Keywords(names))) => names.push(name),
+            (Some(name), _) => pieces.push(Piece::Keywords(vec![name])),
+            (None, _) => pieces.push(Piece::Node(element)),
+        }
+    }
+    pieces
+}
+
+pub(crate) fn write_set<'node, Node>(
+    formatter: &mut Formatter<'_>,
+    pieces: &mut Pieces<'node, Node>,
+    mut elements: Vec<Piece<'node, Node>>,
+) -> FormatResult {
+    if let [Piece::Keywords(names)] = elements.as_mut_slice() {
+        return write_keywords(formatter, "#:{", std::mem::take(names), '}');
+    }
+    pieces.sequence(elements, '}');
+    write!(formatter, "#{{")
+}
+
 pub(crate) fn write_tree<'node, Node>(
     formatter: &mut Formatter<'_>,
     root: &'node Node,
@@ -281,9 +322,44 @@ pub(crate) fn write_tree<'node, Node>(
             Piece::Text(text) => formatter.write_str(text)?,
             Piece::Closer(closer) => write!(formatter, "{closer}")?,
             Piece::Key(key) => write_identifier(formatter, key)?,
+            Piece::Keywords(names) => write_keywords(formatter, "#:[", names, ']')?,
         }
     }
     Ok(())
+}
+
+fn write_keywords(
+    formatter: &mut Formatter<'_>,
+    open: &str,
+    names: Vec<&str>,
+    close: char,
+) -> FormatResult {
+    formatter.write_str(open)?;
+    for (index, name) in names.into_iter().enumerate() {
+        if index > 0 {
+            formatter.write_str(" ")?;
+        }
+        write_identifier(formatter, name)?;
+    }
+    write!(formatter, "{close}")
+}
+
+impl ENotation {
+    pub fn keyword_name(&self) -> Option<&str> {
+        match self {
+            ENotation::Tagged { tag, notation } if tag.value == KEYWORD_TAG => {
+                match &notation.value {
+                    ENotation::Identifier(name) => Some(name),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn notation_keyword_name(notation: &Spanned<ENotation>) -> Option<&str> {
+    notation.value.keyword_name()
 }
 
 pub(crate) fn write_character(formatter: &mut Formatter<'_>, character: char) -> FormatResult {
@@ -401,7 +477,10 @@ impl Display for ENotation {
                     entries,
                 } => {
                     pieces.list(
-                        elements.iter().map(|element| &element.value),
+                        grouping_keywords(elements.iter(), notation_keyword_name)
+                            .into_iter()
+                            .map(|piece| piece.map_node(|element| &element.value))
+                            .collect(),
                         entries
                             .iter()
                             .map(|entry| (entry.key.value.as_str(), &entry.value.value)),
@@ -414,15 +493,22 @@ impl Display for ENotation {
                     elements,
                 } => {
                     pieces.sequence(
-                        elements.iter().map(|element| &element.value),
+                        grouping_keywords(elements.iter(), notation_keyword_name)
+                            .into_iter()
+                            .map(|piece| piece.map_node(|element| &element.value))
+                            .collect(),
                         delimiter.close(),
                     );
                     write!(formatter, "#{}", delimiter.open())
                 }
-                ENotation::Set { elements } => {
-                    pieces.sequence(elements.iter().map(|element| &element.value), '}');
-                    write!(formatter, "#{{")
-                }
+                ENotation::Set { elements } => write_set(
+                    formatter,
+                    pieces,
+                    grouping_keywords(elements.iter(), notation_keyword_name)
+                        .into_iter()
+                        .map(|piece| piece.map_node(|element| &element.value))
+                        .collect(),
+                ),
                 ENotation::Object { entries } => {
                     pieces.object(
                         entries

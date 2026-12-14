@@ -6,8 +6,9 @@ use num_bigint::{BigInt, BigUint};
 use crate::children::{BoxedValue, ValueMap, ValueSet, Values};
 use crate::parser::decimal_literal_from_text;
 use crate::syntax::{
-    DecimalLiteral, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Span, Spanned,
-    write_character, write_decimal, write_identifier, write_string, write_tree,
+    DecimalLiteral, ENotation, FloatLiteral, KEYWORD_TAG, ObjectEntry, QuoteKind, Span, Spanned,
+    grouping_keywords, write_character, write_decimal, write_identifier, write_set, write_string,
+    write_tree,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,6 +111,23 @@ impl Decimal {
 }
 
 impl Value {
+    pub fn keyword(name: &str) -> Value {
+        Value::Tagged {
+            tag: KEYWORD_TAG.to_string(),
+            value: Value::Identifier(name.to_string()).into(),
+        }
+    }
+
+    pub fn keyword_name(&self) -> Option<&str> {
+        match self {
+            Value::Tagged { tag, value } if tag == KEYWORD_TAG => match &**value {
+                Value::Identifier(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn rational(numerator: BigInt, denominator: BigUint) -> Option<Value> {
         if denominator == BigUint::ZERO {
             return None;
@@ -463,20 +481,21 @@ impl Display for Value {
             Value::Identifier(name) => write_identifier(formatter, name),
             Value::List { elements, entries } => {
                 pieces.list(
-                    elements.iter(),
+                    grouping_keywords(elements.iter(), Value::keyword_name),
                     entries.iter().map(|(key, value)| (key.as_str(), value)),
                     ')',
                 );
                 write!(formatter, "(")
             }
             Value::Vector(elements) => {
-                pieces.sequence(elements.iter(), ')');
+                pieces.sequence(grouping_keywords(elements.iter(), Value::keyword_name), ')');
                 write!(formatter, "#(")
             }
-            Value::Set(elements) => {
-                pieces.sequence(elements.iter(), '}');
-                write!(formatter, "#{{")
-            }
+            Value::Set(elements) => write_set(
+                formatter,
+                pieces,
+                grouping_keywords(elements.iter(), Value::keyword_name),
+            ),
             Value::Object(entries) => {
                 pieces.object(entries.iter().map(|(key, value)| (key.as_str(), value)));
                 write!(formatter, "{{")

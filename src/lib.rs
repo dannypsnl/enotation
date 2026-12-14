@@ -22,8 +22,8 @@ pub use parser::{
 };
 pub use stream::{NotationStream, ReaderCharacters, StreamError};
 pub use syntax::{
-    DecimalLiteral, Delimiter, ENotation, FloatLiteral, ObjectEntry, QuoteKind, Scalar, Span,
-    Spanned,
+    DecimalLiteral, Delimiter, ENotation, FloatLiteral, KEYWORD_TAG, ObjectEntry, QuoteKind,
+    Scalar, Span, Spanned,
 };
 pub use value::{Decimal, Rational, Value, ValueError, ValueErrorKind};
 
