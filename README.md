@@ -19,28 +19,45 @@ This project provides an extended s-notation (or s-expression), so called "esn".
 | special float | `+inf.0` `-inf.0` `+nan.0` |
 | string | `"tab\there"`, escapes `\" \\ \n \t \r \0 \u{1F600}` |
 | identifier | `define` `->` `set!` `#%app` `5a` `...` `\|with spaces\|` |
-| keyword | `#:mutable` `#:size`, distinct from the identifier `size` |
 
-A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise; a lone `.` is neither, as in Racket, and neither is a run ending in `:`, such as `name:`, which only quoting can make an identifier: `|name:|`. A lone `:` is still an identifier.
+A run of non-delimiter characters is a number when its whole text has a number's shape, and an identifier otherwise; a lone `.` is neither, as in Racket. A run ending in `:`, such as `name:`, is a label, not an identifier; only quoting makes it an identifier: `|name:|`. A lone `:` is still an identifier.
 
 ### Containers
 
 | Kind | Examples |
 | --- | --- |
-| list | `(a b)` `[a b]` |
+| list | `(a b)` `[a b]` `(window "main" size: 10)` |
 | vector | `#(a b)` `#[a b]` |
 | set | `#{a b}` |
 | object (or table) | `{name: "esn", version: 4,}` |
 
 Object keys are identifiers; a trailing comma is allowed. The `:` after a key may touch it, as in `name:`, or stand apart, as in `name :`; this is unambiguous because no plain identifier ends in `:`.
 
-### Quoting
+### Labels
 
-For data `'x` `` `x `` `,x` `,@x`, and for syntax `#'x` `` #`x `` `#,x` `#,@x`.
+A list holds positional elements, then named entries: `(window "main" size: 10 visible: #t)`. A label is an identifier with `:` touching it, `size:`, or a quoted identifier with `:` touching it, `|x y|:`; each label takes exactly the next notation as its value. Entries are ordered by key, so `(f a: 1 b: 2)` and `(f b: 2 a: 1)` are equal values, and a key may appear once.
+
+Each label is checked on its own, so a mistake is reported where it is:
+
+- `(f a:)`: expected a value for `a:`
+- `(f a: b: 1)`: expected a value for `a:`, found label `b:`
+- `(f a: 1 x)`: positional element after named entry `a:`
+- `#(a: 1)`: label `a:` is allowed only in a list
+
+A `:` standing apart stays an identifier, so `(define x : i32 1)` is five elements. A list and an object stay distinct: `(a: 1)` is not `{a: 1}`, and `()` is not `{}`.
 
 ### Tags
 
-`#^prefix/name notation` tags a notation, as in `#^time/instant "2026-01-01T00:00:00Z"`. Names without a prefix are reserved.
+`#:prefix/name notation` tags a notation, as in `#:time/instant "2026-01-01T00:00:00Z"`. Names without a prefix are reserved; the reserved tags are the quotes below.
+
+### Quoting
+
+Quotes are reserved tags: `'x` is `#:quote x`.
+
+| Sugar | Tag |
+| --- | --- |
+| `'x` `` `x `` `,x` `,@x` | `#:quote x` `#:quasiquote x` `#:unquote x` `#:unquote-splicing x` |
+| `#'x` `` #`x `` `#,x` `#,@x` | `#:syntax x` `#:quasisyntax x` `#:unsyntax x` `#:unsyntax-splicing x` |
 
 ### Comments
 
@@ -48,11 +65,11 @@ For data `'x` `` `x `` `,x` `,@x`, and for syntax `#'x` `` #`x `` `#,x` `#,@x`.
 
 ### Binary canonical encoding
 
-The encoding is of values, not of how they were written: equal values encode to identical bytes, so an encoding can be hashed, compared, or signed. A notation becomes a value first; `1/0` and an object with a duplicate key have no value and are reported with their span.
+The encoding is of values, not of how they were written: equal values encode to identical bytes, so an encoding can be hashed, compared, or signed. A notation becomes a value first; `1/0` and a list or object with a duplicate key have no value and are reported with their span.
 
 - One tag byte per kind. Lengths are minimal unsigned LEB128. Integers are minimal big-endian two's complement.
-- `1.50` = `1.5`, `-0.0` = `0.0`, `10/20` = `1/2`, `4/2` = `2`, `(a)` = `[a]`.
-- Set elements are deduplicated and sorted by their encodings. Object keys are sorted.
+- `1.50` = `1.5`, `-0.0` = `0.0`, `10/20` = `1/2`, `4/2` = `2`, `(a)` = `[a]`, `'x` = `#:quote x`.
+- Set elements are deduplicated and sorted by their encodings. Object keys and list labels are sorted.
 - Every value is self-delimiting, so a file is its values concatenated, and `ValueStream` reads them from a reader one at a time.
 - The decoder rejects anything non-canonical and nesting deeper than 128.
 
@@ -65,11 +82,10 @@ The encoding is of values, not of how they were written: equal values encode to 
 | `07` | rational | numerator, denominator (reduced, at least 2) |
 | `08` | decimal | digits after the point as varint, then the signed digits as integer |
 | `09` `0A` | string, identifier | length, UTF-8 |
-| `0B` `0C` `0D` | list, vector, set | count, elements |
+| `0B` | list | count, elements, then entry count, key (length, UTF-8) and value per entry |
+| `0C` `0D` | vector, set | count, elements |
 | `0E` | object | count, then key (length, UTF-8) and value per entry |
-| `0F` | tagged | tag name (length, UTF-8), the tagged value |
-| `10`–`17` | `'` `` ` `` `,` `,@` `#'` `` #` `` `#,` `#,@` | the quoted value |
-| `18` | keyword | length, UTF-8 |
+| `0F` | tagged, quotes included | tag name (length, UTF-8), the tagged value |
 
 ## Examples
 

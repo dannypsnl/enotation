@@ -176,6 +176,8 @@ enum PartialNode {
         container: Container,
         start: usize,
         elements: Vec<Spanned<ENotation>>,
+        entries: Vec<ObjectEntry>,
+        key: Option<Spanned<String>>,
     },
     Object {
         start: usize,
@@ -216,13 +218,26 @@ impl PartialNode {
                 container: sequence,
                 start,
                 elements: Vec::new(),
+                entries: Vec::new(),
+                key: None,
             },
         }
     }
 
     fn give(&mut self, notation: Spanned<ENotation>) {
         match self {
-            PartialNode::Sequence { elements, .. } => elements.push(notation),
+            PartialNode::Sequence {
+                elements,
+                entries,
+                key,
+                ..
+            } => match key.take() {
+                Some(key) => entries.push(ObjectEntry {
+                    key,
+                    value: notation,
+                }),
+                None => elements.push(notation),
+            },
             PartialNode::Object { entries, key, .. } => entries.push(ObjectEntry {
                 key: key.take().expect("an object value follows its key"),
                 value: notation,
@@ -238,12 +253,15 @@ impl PartialNode {
                 container,
                 start,
                 elements,
+                entries,
+                ..
             } => (
                 start,
                 match container {
                     Container::List(delimiter) => ENotation::List {
                         delimiter,
                         elements: elements.into(),
+                        entries: entries.into(),
                     },
                     Container::Vector(delimiter) => ENotation::Vector {
                         delimiter,
@@ -304,8 +322,10 @@ impl NotationAlgebra for SyntaxTree {
     }
 
     fn key(&mut self, partial: &mut PartialNotation, key: Spanned<String>) {
-        let PartialNode::Object { key: slot, .. } = &mut partial.0 else {
-            unreachable!("keys appear only inside objects");
+        let (PartialNode::Object { key: slot, .. } | PartialNode::Sequence { key: slot, .. }) =
+            &mut partial.0
+        else {
+            unreachable!("keys appear only inside lists and objects");
         };
         *slot = Some(key);
     }
@@ -506,36 +526,42 @@ pub(crate) fn quoted_identifier<Source: CharacterSource>(
     Ok(name)
 }
 
-pub(crate) fn keyword<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Scalar> {
-    expect_text("#:")(input)?;
-    let start = input.position();
-    let name = input.advance_while(is_atom_character);
-    if name.is_empty() {
-        return input.error_at(start, "expected a keyword name after `#:`");
+pub(crate) enum Atom {
+    Scalar(Scalar),
+    Label(String),
+}
+
+pub(crate) fn quoted_identifier_or_label<Source: CharacterSource>(
+    input: &mut Input<Source>,
+) -> ParseResult<Atom> {
+    let name = quoted_identifier(input)?;
+    let colon_touches =
+        input.peek() == Some(':') && !input.peek_nth(1).is_some_and(is_atom_character);
+    if colon_touches {
+        input.advance();
+        return Ok(Atom::Label(name));
     }
-    if !is_plain_identifier(&name) {
-        return input.error_at(start, format!("keyword name `{name}` is not an identifier"));
-    }
-    Ok(Scalar::Keyword(name))
+    Ok(Atom::Scalar(Scalar::Identifier(name)))
 }
 
 pub(crate) fn is_tag_name(name: &str) -> bool {
     is_plain_identifier(name)
-        && name
-            .split_once('/')
-            .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty())
+        && (QuoteKind::from_tag_name(name).is_some()
+            || name
+                .split_once('/')
+                .is_some_and(|(prefix, rest)| !prefix.is_empty() && !rest.is_empty()))
 }
 
 pub(crate) fn tag_name<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<String> {
     let start = input.position();
     let name = input.advance_while(is_atom_character);
     if name.is_empty() {
-        return input.error_at(start, "expected a tag name after `#^`");
+        return input.error_at(start, "expected a tag name after `#:`");
     }
     if !is_tag_name(&name) {
         return input.error_at(
             start,
-            format!("tag `{name}` is not of the form `prefix/name`"),
+            format!("tag `{name}` is neither of the form `prefix/name` nor reserved"),
         );
     }
     Ok(name)
@@ -670,13 +696,23 @@ fn classify_atom(text: &str) -> AtomClass {
     }
 }
 
-pub(crate) fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Scalar> {
+pub(crate) fn atom<Source: CharacterSource>(input: &mut Input<Source>) -> ParseResult<Atom> {
     let start = input.position();
     let text = input.advance_while(is_atom_character);
     if text.is_empty() {
         return input.error_at(start, "expected an atom");
     }
-    scalar_from_atom_text(input, start, text)
+    if let AtomClass::TrailingColon = classify_atom(&text) {
+        let name = &text[..text.len() - ':'.len_utf8()];
+        if !is_plain_identifier(name) {
+            return input.error_at(
+                start,
+                format!("label `{text}` does not name an identifier; write `|{name}|:`"),
+            );
+        }
+        return Ok(Atom::Label(name.to_string()));
+    }
+    scalar_from_atom_text(input, start, text).map(Atom::Scalar)
 }
 
 fn scalar_from_atom_text<Source: CharacterSource>(

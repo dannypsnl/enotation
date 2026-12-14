@@ -210,7 +210,6 @@ fn invalid_identifier() {
     assert!(parse_notation("#abc").is_err());
     assert!(parse_notation("`").is_err());
     assert!(parse_notation("a:").is_err());
-    assert!(parse_notation("(a: b)").is_err());
     assert!(parse_notation("#:a:").is_err());
     assert_snapshot!(notation("a:b"), @"a:b");
     assert_snapshot!(notation("|a:|"), @"|a:|");
@@ -340,7 +339,7 @@ fn object_errors_name_the_object_position() {
         message("{: 1}"),
         "1:4: expected `:` after object key `:`, found `1`"
     );
-    assert_eq!(message("a:"), "1:1: identifier `a:` cannot end with `:`");
+    assert_eq!(message("a:"), "1:1: label `a:` is allowed only in a list");
 }
 
 #[test]
@@ -391,28 +390,74 @@ fn parse_syntaxing() {
 }
 
 #[test]
-fn parse_keyword() {
-    assert_snapshot!(notation("(struct point (x y) #:mutable #:guard check)"), @"(struct point (x y) #:mutable #:guard check)");
-    assert_snapshot!(notation("#:set!"), @"#:set!");
-    assert!(matches!(unspanned("#:size"), ENotation::Keyword(name) if name == "size"));
-    assert_ne!(value("#:size"), value("size"));
-    assert_ne!(value("#:size"), value(":size"));
+fn parse_labels() {
+    assert_snapshot!(notation("(window \"main\" size: 10 visible: #t)"), @r#"(window "main" size: 10 visible: #t)"#);
+    assert_snapshot!(notation("(point x : 1)"), @"(point x : 1)");
+    assert_snapshot!(notation("[f a:(1 2)]"), @"[f a: (1 2)]");
+    assert_snapshot!(notation("(size: 1)"), @"(size: 1)");
+    assert_snapshot!(notation("(f |x y|: 1 |a:|: 2)"), @"(f |x y|: 1 |a:|: 2)");
+    assert_snapshot!(notation("(f |a|:b)"), @"(f a :b)");
+    assert_snapshot!(notation("(f a: #;1 2)"), @"(f a: 2)");
+    assert_snapshot!(notation("(f a: 1 #;x)"), @"(f a: 1)");
+    assert_snapshot!(notation("(:: 1)"), @"(:: 1)");
+    assert_snapshot!(notation("(#%a: 1)"), @"(#%a: 1)");
+    let ENotation::List {
+        elements, entries, ..
+    } = unspanned("(f x size: 10)")
+    else {
+        panic!("expected a list");
+    };
+    assert_eq!(elements.len(), 2);
+    assert_eq!(entries[0].key.value, "size");
+    assert_eq!(entries[0].key.span, crate::Span { start: 5, end: 9 });
+}
+
+#[test]
+fn label_errors_name_the_label() {
     let error = |source: &str| parse_notation(source).unwrap_err().to_string();
-    assert_snapshot!(error("#: x"), @"1:3: expected a keyword name after `#:`");
-    assert_snapshot!(error("#:1"), @"1:3: keyword name `1` is not an identifier");
-    assert_snapshot!(notation("#:..."), @"#:...");
-    assert_snapshot!(error("#:."), @"1:3: keyword name `.` is not an identifier");
+    assert_snapshot!(error("(f a: 1 x)"), @"1:9: positional element after named entry `a:`");
+    assert_snapshot!(error("(f a: 1 (x))"), @"1:9: positional element after named entry `a:`");
+    assert_snapshot!(error("(f a: 1 'x)"), @"1:9: positional element after named entry `a:`");
+    assert_snapshot!(error("(f a:)"), @"1:6: expected a value for `a:`, found `)`");
+    assert_snapshot!(error("(f a: #;1)"), @"1:10: expected a value for `a:`, found `)`");
+    assert_snapshot!(error("(f a:"), @"1:6: expected a value for `a:`, found end of input");
+    assert_snapshot!(error("(f a: b: 1)"), @"1:7: expected a value for `a:`, found label `b:`");
+    assert_snapshot!(error("#(a: 1)"), @"1:3: label `a:` is allowed only in a list");
+    assert_snapshot!(error("#{a: 1}"), @"1:3: label `a:` is allowed only in a list");
+    assert_snapshot!(error("{a : b: 1}"), @"1:6: label `b:` is allowed only in a list");
+    assert_snapshot!(error("'a:"), @"1:2: label `a:` is allowed only in a list");
+    assert_snapshot!(error("|a|:"), @"1:1: label `a:` is allowed only in a list");
+    assert_snapshot!(error("(1: 2)"), @"1:2: label `1:` does not name an identifier; write `|1|:`");
+    assert_snapshot!(error("(a:: 2)"), @"1:2: label `a::` does not name an identifier; write `|a:|:`");
+}
+
+#[test]
+fn labels_make_named_entries() {
+    assert_eq!(value("(f a: 1 b: 2)"), value("(f b: 2 a: 1)"));
+    assert_ne!(value("(f a: 1)"), value("(f a 1)"));
+    assert_ne!(value("(a: 1)"), value("{a: 1}"));
+    assert_ne!(value("()"), value("{}"));
+    assert_snapshot!(value("(f x b: 2 a: 1)").to_string(), @"(f x a: 1 b: 2)");
+    assert_snapshot!(value("(a: (b: 1))").to_string(), @"(a: (b: 1))");
+    let error = notation("(f a: 1 a: 2)").to_value().unwrap_err();
+    assert_eq!(
+        error.kind,
+        crate::ValueErrorKind::DuplicateKey {
+            key: "a".to_string()
+        }
+    );
+    assert_eq!(error.span.byte_range(), 8..9);
 }
 
 #[test]
 fn parse_tagged() {
-    assert_snapshot!(notation("#^myapp/point {x : 1, y : 2}"), @"#^myapp/point {x: 1, y: 2}");
-    assert_snapshot!(notation("#^a/b\"s\""), @r#"#^a/b "s""#);
-    assert_snapshot!(notation("#^a/b ; note\n #^c/d 1"), @"#^a/b #^c/d 1");
-    assert_snapshot!(notation("'#^a/b x"), @"'#^a/b x");
-    assert_snapshot!(notation("(1 #;#^a/b x 2)"), @"(1 2)");
-    assert_snapshot!(notation("#^a/b #;x y"), @"#^a/b y");
-    let ENotation::List { elements, .. } = unspanned("(#^time/instant \"2026\")") else {
+    assert_snapshot!(notation("#:myapp/point {x : 1, y : 2}"), @"#:myapp/point {x: 1, y: 2}");
+    assert_snapshot!(notation("#:a/b\"s\""), @r#"#:a/b "s""#);
+    assert_snapshot!(notation("#:a/b ; note\n #:c/d 1"), @"#:a/b #:c/d 1");
+    assert_snapshot!(notation("'#:a/b x"), @"'#:a/b x");
+    assert_snapshot!(notation("(1 #;#:a/b x 2)"), @"(1 2)");
+    assert_snapshot!(notation("#:a/b #;x y"), @"#:a/b y");
+    let ENotation::List { elements, .. } = unspanned("(#:time/instant \"2026\")") else {
         panic!("expected a list");
     };
     let Some(Spanned {
@@ -429,15 +474,29 @@ fn parse_tagged() {
 }
 
 #[test]
+fn quotes_are_reserved_tags() {
+    for kind in QuoteKind::ALL {
+        let sugared = format!("{}x", kind.prefix());
+        let tagged = format!("#:{} x", kind.tag_name());
+        assert_eq!(value(&sugared), value(&tagged), "`{sugared}`");
+        assert_eq!(value(&tagged).to_string(), sugared);
+    }
+    assert_snapshot!(notation("#:quote x"), @"#:quote x");
+    assert_ne!(value("'x"), value("(quote x)"));
+}
+
+#[test]
 fn invalid_tagged() {
     let error = |source: &str| parse_notation(source).unwrap_err().to_string();
-    assert_snapshot!(error("#^point 1"), @"1:3: tag `point` is not of the form `prefix/name`");
-    assert_snapshot!(error("#^ 1"), @"1:3: expected a tag name after `#^`");
-    assert_snapshot!(error("#^/b 1"), @"1:3: tag `/b` is not of the form `prefix/name`");
-    assert_snapshot!(error("#^a/ 1"), @"1:3: tag `a/` is not of the form `prefix/name`");
-    assert_snapshot!(error("#^1/2 1"), @"1:3: tag `1/2` is not of the form `prefix/name`");
-    assert_snapshot!(error("#^a/b"), @"1:6: unexpected end of input");
-    assert_snapshot!(error("(#^a/b)"), @"1:7: unexpected `)`");
+    assert_snapshot!(error("#:point 1"), @"1:3: tag `point` is neither of the form `prefix/name` nor reserved");
+    assert_snapshot!(error("#: 1"), @"1:3: expected a tag name after `#:`");
+    assert_snapshot!(error("#:/b 1"), @"1:3: tag `/b` is neither of the form `prefix/name` nor reserved");
+    assert_snapshot!(error("#:a/ 1"), @"1:3: tag `a/` is neither of the form `prefix/name` nor reserved");
+    assert_snapshot!(error("#:1/2 1"), @"1:3: tag `1/2` is neither of the form `prefix/name` nor reserved");
+    assert_snapshot!(error("#:mutable"), @"1:3: tag `mutable` is neither of the form `prefix/name` nor reserved");
+    assert!(parse_notation("#^a/b 1").is_err());
+    assert_snapshot!(error("#:a/b"), @"1:6: unexpected end of input");
+    assert_snapshot!(error("(#:a/b)"), @"1:7: unexpected `)`");
 }
 
 #[test]
@@ -524,7 +583,7 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
         ("{a: ", "}"),
         ("'", ""),
         ("#{", "}"),
-        ("#^a/b ", ""),
+        ("#:a/b ", ""),
     ] {
         let source = format!("{}1{}", open.repeat(depth), close.repeat(depth));
         let notation = notation(&source);
@@ -538,9 +597,10 @@ fn deep_notations_print_convert_and_encode_without_recursion() {
 
 fn encode_nesting_overhead(open: &str) -> usize {
     match open {
-        "'" => 1,
+        "(" => 3,
+        "'" => 7,
         "{a: " => 4,
-        "#^a/b " => 5,
+        "#:a/b " => 5,
         _ => 2,
     }
 }
@@ -696,7 +756,7 @@ mod events {
     #[test]
     fn tags_open_a_container() {
         assert_eq!(
-            events("#^a/b x"),
+            events("#:a/b x"),
             [
                 Event::Open {
                     container: Container::Tagged(Spanned {
@@ -1023,12 +1083,22 @@ mod binary_encoding {
         assert_eq!(encode("\"é\""), [0x09, 0x02, 0xC3, 0xA9]);
         assert_eq!(
             encode("(1 a)"),
-            [0x0B, 0x02, 0x06, 0x01, 0x01, 0x0A, 0x01, 0x61]
+            [0x0B, 0x02, 0x06, 0x01, 0x01, 0x0A, 0x01, 0x61, 0x00]
         );
-        assert_eq!(encode("#,@a"), [0x17, 0x0A, 0x01, 0x61]);
-        assert_eq!(encode("#:a"), [0x18, 0x01, 0x61]);
         assert_eq!(
-            encode("#^a/b 1"),
+            encode("(1 k: 2)"),
+            [
+                0x0B, 0x01, 0x06, 0x01, 0x01, 0x01, 0x01, 0x6B, 0x06, 0x01, 0x02
+            ]
+        );
+        assert_eq!(encode("()"), [0x0B, 0x00, 0x00]);
+        assert_eq!(encode("{}"), [0x0E, 0x00]);
+        let mut unsyntax_splicing = vec![0x0F, 0x11];
+        unsyntax_splicing.extend_from_slice(b"unsyntax-splicing");
+        unsyntax_splicing.extend_from_slice(&[0x0A, 0x01, 0x61]);
+        assert_eq!(encode("#,@a"), unsyntax_splicing);
+        assert_eq!(
+            encode("#:a/b 1"),
             [0x0F, 0x03, 0x61, 0x2F, 0x62, 0x06, 0x01, 0x01]
         );
         assert_eq!(
@@ -1052,6 +1122,8 @@ mod binary_encoding {
             ("#{3 1 2 1}", "#{1 2 3}"),
             ("#{1.5 1.50}", "#{1.5}"),
             ("{b : 1, a : 2}", "{a : 2, b : 1}"),
+            ("(f b: 1 a: 2)", "(f a: 2 b: 1)"),
+            ("'x", "#:quote x"),
             ("-nan.0", "+nan.0"),
         ] {
             assert_eq!(encode(left), encode(right), "`{left}` and `{right}`");
@@ -1067,9 +1139,11 @@ mod binary_encoding {
             ("#(1)", "(1)"),
             ("#{1}", "(1)"),
             ("#\\a", "\"a\""),
-            ("#:a", "a"),
-            ("#^a/b x", "#^a/c x"),
-            ("#^a/b x", "'x"),
+            ("()", "{}"),
+            ("(a: 1)", "{a: 1}"),
+            ("(a 1)", "(a: 1)"),
+            ("#:a/b x", "#:a/c x"),
+            ("#:a/b x", "'x"),
             ("+inf.0", "-inf.0"),
         ] {
             assert_ne!(encode(left), encode(right), "`{left}` and `{right}`");
@@ -1079,8 +1153,8 @@ mod binary_encoding {
     #[test]
     fn decodes_back_to_canonical_text() {
         assert_snapshot!(
-            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #^p/q [1.50] #:k 123456789012345678901234567890)"#),
-            @r#"(a (b) #(1 2) #{1 2 3} {a: 2, b: 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #^p/q (1.5) #:k 123456789012345678901234567890)"#
+            round_trip(r#"(a [b] #[1 2] #{3 1 2} {b : 1, a : 2} 'x #`(#,@y) "s\n" #\space 10/20 1.50 -0.0 +inf.0 |x y| #:p/q [1.50] 123456789012345678901234567890 z: (y: 1) |k l|: 2)"#),
+            @r#"(a (b) #(1 2) #{1 2 3} {a: 2, b: 1} 'x #`(#,@y) "s\n" #\space 1/2 1.5 0.0 +inf.0 |x y| #:p/q (1.5) 123456789012345678901234567890 |k l|: 2 z: (y: 1))"#
         );
     }
 
@@ -1125,15 +1199,12 @@ mod binary_encoding {
         let error = super::notation(source).to_value().unwrap_err();
         assert_eq!(
             error.kind,
-            crate::ValueErrorKind::DuplicateObjectKey {
+            crate::ValueErrorKind::DuplicateKey {
                 key: "a".to_string()
             }
         );
         assert_eq!(error.span.byte_range(), 15..16);
-        assert_eq!(
-            error.to_string(),
-            "bytes 15..16: object has duplicate key `a`"
-        );
+        assert_eq!(error.to_string(), "bytes 15..16: duplicate key `a`");
     }
 
     #[test]
@@ -1194,16 +1265,26 @@ mod binary_encoding {
             (
                 &[0x0E, 0x02, 0x01, 0x62, 0x01, 0x01, 0x61, 0x01],
                 5,
-                |kind| matches!(kind, UnsortedOrDuplicateObjectKeys),
+                |kind| matches!(kind, UnsortedOrDuplicateKeys),
             ),
+            (
+                &[0x0B, 0x00, 0x02, 0x01, 0x62, 0x01, 0x01, 0x61, 0x01],
+                6,
+                |kind| matches!(kind, UnsortedOrDuplicateKeys),
+            ),
+            (&[0x0B, 0x01, 0x01], 3, |kind| {
+                matches!(kind, UnexpectedEndOfInput)
+            }),
             (&[0x0B, 0xFF, 0x01], 1, |kind| {
                 matches!(kind, UnexpectedEndOfInput)
             }),
             (&too_deep, 256, |kind| matches!(kind, NestingTooDeep)),
-            (&[0x18, 0x01, 0x31], 1, |kind| {
-                matches!(kind, InvalidKeywordName)
+            (&[0x10, 0x0A, 0x01, 0x61], 0, |kind| {
+                matches!(kind, UnknownTag(0x10))
             }),
-            (&[0x18, 0x00], 1, |kind| matches!(kind, InvalidKeywordName)),
+            (&[0x18, 0x01, 0x61], 0, |kind| {
+                matches!(kind, UnknownTag(0x18))
+            }),
             (&[0x0F, 0x01, 0x61, 0x01], 1, |kind| {
                 matches!(kind, InvalidTagName)
             }),
@@ -1222,9 +1303,11 @@ mod binary_encoding {
     fn decodes_nesting_up_to_the_limit() {
         let mut deepest_allowed = [0x0B, 0x01].repeat(128);
         deepest_allowed.push(0x01);
+        deepest_allowed.extend([0x00].repeat(128));
         assert!(decode_value(&deepest_allowed).is_ok());
         let mut one_deeper = [0x0B, 0x01].repeat(129);
         one_deeper.push(0x01);
+        one_deeper.extend([0x00].repeat(129));
         assert!(matches!(
             decode_value(&one_deeper).unwrap_err().kind,
             BinaryDecodeErrorKind::NestingTooDeep
@@ -1262,7 +1345,7 @@ mod binary_encoding {
             error.kind,
             BinaryDecodeErrorKind::UnexpectedEndOfInput
         ));
-        assert_eq!(error.offset, 11);
+        assert_eq!(error.offset, 12);
         assert!(stream.next().is_none());
 
         let empty = ValueStream::new(Cursor::new(Vec::new()));

@@ -24,10 +24,10 @@ pub enum ENotation {
     Float(FloatLiteral),
     String(String),
     Identifier(String),
-    Keyword(String),
     List {
         delimiter: Delimiter,
         elements: Notations,
+        entries: ObjectEntries,
     },
     Vector {
         delimiter: Delimiter,
@@ -61,7 +61,6 @@ pub enum Scalar {
     Float(FloatLiteral),
     String(String),
     Identifier(String),
-    Keyword(String),
 }
 
 impl From<Scalar> for ENotation {
@@ -80,7 +79,6 @@ impl From<Scalar> for ENotation {
             Scalar::Float(float) => ENotation::Float(float),
             Scalar::String(string) => ENotation::String(string),
             Scalar::Identifier(name) => ENotation::Identifier(name),
-            Scalar::Keyword(name) => ENotation::Keyword(name),
         }
     }
 }
@@ -147,6 +145,36 @@ impl Delimiter {
 }
 
 impl QuoteKind {
+    pub const ALL: [QuoteKind; 8] = [
+        QuoteKind::Quote,
+        QuoteKind::Quasiquote,
+        QuoteKind::Unquote,
+        QuoteKind::UnquoteSplicing,
+        QuoteKind::Syntax,
+        QuoteKind::Quasisyntax,
+        QuoteKind::Unsyntax,
+        QuoteKind::UnsyntaxSplicing,
+    ];
+
+    pub fn tag_name(self) -> &'static str {
+        match self {
+            QuoteKind::Quote => "quote",
+            QuoteKind::Quasiquote => "quasiquote",
+            QuoteKind::Unquote => "unquote",
+            QuoteKind::UnquoteSplicing => "unquote-splicing",
+            QuoteKind::Syntax => "syntax",
+            QuoteKind::Quasisyntax => "quasisyntax",
+            QuoteKind::Unsyntax => "unsyntax",
+            QuoteKind::UnsyntaxSplicing => "unsyntax-splicing",
+        }
+    }
+
+    pub fn from_tag_name(name: &str) -> Option<QuoteKind> {
+        QuoteKind::ALL
+            .into_iter()
+            .find(|kind| kind.tag_name() == name)
+    }
+
     pub fn prefix(self) -> &'static str {
         match self {
             QuoteKind::Quote => "'",
@@ -188,7 +216,25 @@ impl<'node, Node> Pieces<'node, Node> {
         elements: impl DoubleEndedIterator<Item = &'node Node> + ExactSizeIterator,
         closer: char,
     ) {
+        self.list(elements, std::iter::empty(), closer);
+    }
+
+    pub(crate) fn list(
+        &mut self,
+        elements: impl DoubleEndedIterator<Item = &'node Node> + ExactSizeIterator,
+        entries: impl DoubleEndedIterator<Item = (&'node str, &'node Node)> + ExactSizeIterator,
+        closer: char,
+    ) {
         self.stack.push(Piece::Closer(closer));
+        let element_count = elements.len();
+        for (index, (key, value)) in entries.enumerate().rev() {
+            self.stack.push(Piece::Node(value));
+            self.stack.push(Piece::Text(": "));
+            self.stack.push(Piece::Key(key));
+            if element_count + index > 0 {
+                self.stack.push(Piece::Text(" "));
+            }
+        }
         for (index, element) in elements.enumerate().rev() {
             self.stack.push(Piece::Node(element));
             if index > 0 {
@@ -349,13 +395,16 @@ impl Display for ENotation {
                 ENotation::Float(float) => write!(formatter, "{float}"),
                 ENotation::String(string) => write_string(formatter, string),
                 ENotation::Identifier(name) => write_identifier(formatter, name),
-                ENotation::Keyword(name) => write!(formatter, "#:{name}"),
                 ENotation::List {
                     delimiter,
                     elements,
+                    entries,
                 } => {
-                    pieces.sequence(
+                    pieces.list(
                         elements.iter().map(|element| &element.value),
+                        entries
+                            .iter()
+                            .map(|entry| (entry.key.value.as_str(), &entry.value.value)),
                         delimiter.close(),
                     );
                     write!(formatter, "{}", delimiter.open())
@@ -388,7 +437,7 @@ impl Display for ENotation {
                 }
                 ENotation::Tagged { tag, notation } => {
                     pieces.node(&notation.value);
-                    write!(formatter, "#^{} ", tag.value)
+                    write!(formatter, "#:{} ", tag.value)
                 }
             },
         )

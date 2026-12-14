@@ -153,9 +153,21 @@ fn has_notation_children(notation: &Spanned<ENotation>) -> bool {
 fn dismantle_notations(mut pending: Vec<Spanned<ENotation>>) {
     while let Some(notation) = pending.pop() {
         match notation.value {
-            ENotation::List { mut elements, .. }
-            | ENotation::Vector { mut elements, .. }
-            | ENotation::Set { mut elements } => {
+            ENotation::List {
+                mut elements,
+                mut entries,
+                ..
+            } => {
+                pending.extend(elements.0.drain(..).filter(has_notation_children));
+                pending.extend(
+                    entries
+                        .0
+                        .drain(..)
+                        .map(|entry| entry.value)
+                        .filter(has_notation_children),
+                );
+            }
+            ENotation::Vector { mut elements, .. } | ENotation::Set { mut elements } => {
                 pending.extend(elements.0.drain(..).filter(has_notation_children))
             }
             ENotation::Object { mut entries } => pending.extend(
@@ -214,11 +226,10 @@ impl Drop for BoxedNotation {
 fn has_value_children(value: &Value) -> bool {
     matches!(
         value,
-        Value::List(_)
+        Value::List { .. }
             | Value::Vector(_)
             | Value::Set(_)
             | Value::Object(_)
-            | Value::Quoted { .. }
             | Value::Tagged { .. }
     )
 }
@@ -226,7 +237,18 @@ fn has_value_children(value: &Value) -> bool {
 fn dismantle_values(mut pending: Vec<Value>) {
     while let Some(value) = pending.pop() {
         match value {
-            Value::List(mut elements) | Value::Vector(mut elements) => {
+            Value::List {
+                mut elements,
+                mut entries,
+            } => {
+                pending.extend(elements.0.drain(..).filter(has_value_children));
+                pending.extend(
+                    std::mem::take(&mut entries.0)
+                        .into_values()
+                        .filter(has_value_children),
+                );
+            }
+            Value::Vector(mut elements) => {
                 pending.extend(elements.0.drain(..).filter(has_value_children))
             }
             Value::Set(mut elements) => pending.extend(
@@ -239,7 +261,7 @@ fn dismantle_values(mut pending: Vec<Value>) {
                     .into_values()
                     .filter(has_value_children),
             ),
-            Value::Quoted { mut value, .. } | Value::Tagged { mut value, .. } => {
+            Value::Tagged { mut value, .. } => {
                 let quoted = value.take();
                 if has_value_children(&quoted) {
                     pending.push(quoted);

@@ -22,33 +22,11 @@ pub enum Value {
     NotANumber,
     String(String),
     Identifier(String),
-    Keyword(String),
-    List(Values),
+    List { elements: Values, entries: ValueMap },
     Vector(Values),
     Set(ValueSet),
     Object(ValueMap),
-    Quoted { kind: QuoteKind, value: BoxedValue },
     Tagged { tag: String, value: BoxedValue },
-}
-
-pub(crate) enum Prefix {
-    Quote(QuoteKind),
-    Tag(String),
-}
-
-impl Prefix {
-    pub(crate) fn wrap(self, value: Value) -> Value {
-        match self {
-            Prefix::Quote(kind) => Value::Quoted {
-                kind,
-                value: value.into(),
-            },
-            Prefix::Tag(tag) => Value::Tagged {
-                tag,
-                value: value.into(),
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,7 +51,7 @@ pub struct ValueError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueErrorKind {
     ZeroDenominator,
-    DuplicateObjectKey { key: String },
+    DuplicateKey { key: String },
 }
 
 impl Display for ValueError {
@@ -83,8 +61,8 @@ impl Display for ValueError {
             ValueErrorKind::ZeroDenominator => {
                 write!(formatter, "rational with zero denominator has no value")
             }
-            ValueErrorKind::DuplicateObjectKey { key } => {
-                write!(formatter, "object has duplicate key `{key}`")
+            ValueErrorKind::DuplicateKey { key } => {
+                write!(formatter, "duplicate key `{key}`")
             }
         }
     }
@@ -209,13 +187,16 @@ enum ValueFrame<'notation> {
         remaining: std::slice::Iter<'notation, Spanned<ENotation>>,
         values: Vec<Value>,
     },
-    Object {
-        remaining: std::slice::Iter<'notation, ObjectEntry>,
-        object: BTreeMap<String, Value>,
+    Keyed {
+        kind: KeyedKind,
+        remaining_elements: std::slice::Iter<'notation, Spanned<ENotation>>,
+        remaining_entries: std::slice::Iter<'notation, ObjectEntry>,
+        values: Vec<Value>,
+        entries: BTreeMap<String, Value>,
         pending_key: Option<String>,
     },
-    Prefixed {
-        prefix: Prefix,
+    Tagged {
+        tag: String,
         notation: Option<&'notation Spanned<ENotation>>,
         value: Option<Value>,
     },
@@ -223,9 +204,14 @@ enum ValueFrame<'notation> {
 
 #[derive(Clone, Copy)]
 enum SequenceKind {
-    List,
     Vector,
     Set,
+}
+
+#[derive(Clone, Copy)]
+enum KeyedKind {
+    List,
+    Object,
 }
 
 enum Converted<'notation> {
@@ -242,35 +228,59 @@ impl<'notation> ValueFrame<'notation> {
         }
     }
 
+    fn keyed(
+        kind: KeyedKind,
+        elements: &'notation [Spanned<ENotation>],
+        entries: &'notation [ObjectEntry],
+    ) -> Self {
+        ValueFrame::Keyed {
+            kind,
+            remaining_elements: elements.iter(),
+            remaining_entries: entries.iter(),
+            values: Vec::with_capacity(elements.len()),
+            entries: BTreeMap::new(),
+            pending_key: None,
+        }
+    }
+
     fn receive(&mut self, child: Value) {
         match self {
             ValueFrame::Sequence { values, .. } => values.push(child),
-            ValueFrame::Object {
-                object,
+            ValueFrame::Keyed {
+                values,
+                entries,
                 pending_key,
                 ..
-            } => {
-                object.insert(pending_key.take().expect("a key precedes its value"), child);
-            }
-            ValueFrame::Prefixed { value, .. } => *value = Some(child),
+            } => match pending_key.take() {
+                Some(key) => {
+                    entries.insert(key, child);
+                }
+                None => values.push(child),
+            },
+            ValueFrame::Tagged { value, .. } => *value = Some(child),
         }
     }
 
     fn next_child(&mut self) -> Result<Option<&'notation Spanned<ENotation>>, ValueError> {
         match self {
             ValueFrame::Sequence { remaining, .. } => Ok(remaining.next()),
-            ValueFrame::Object {
-                remaining,
-                object,
+            ValueFrame::Keyed {
+                remaining_elements,
+                remaining_entries,
+                entries,
                 pending_key,
+                ..
             } => {
-                let Some(entry) = remaining.next() else {
+                if let Some(element) = remaining_elements.next() {
+                    return Ok(Some(element));
+                }
+                let Some(entry) = remaining_entries.next() else {
                     return Ok(None);
                 };
-                if object.contains_key(&entry.key.value) {
+                if entries.contains_key(&entry.key.value) {
                     return Err(ValueError {
                         span: entry.key.span,
-                        kind: ValueErrorKind::DuplicateObjectKey {
+                        kind: ValueErrorKind::DuplicateKey {
                             key: entry.key.value.clone(),
                         },
                     });
@@ -278,17 +288,26 @@ impl<'notation> ValueFrame<'notation> {
                 *pending_key = Some(entry.key.value.clone());
                 Ok(Some(&entry.value))
             }
-            ValueFrame::Prefixed { notation, .. } => Ok(notation.take()),
+            ValueFrame::Tagged { notation, .. } => Ok(notation.take()),
         }
     }
 
     fn finish(self) -> Value {
         match self {
-            ValueFrame::Sequence {
-                kind: SequenceKind::List,
+            ValueFrame::Keyed {
+                kind: KeyedKind::List,
                 values,
+                entries,
                 ..
-            } => Value::List(values.into()),
+            } => Value::List {
+                elements: values.into(),
+                entries: entries.into(),
+            },
+            ValueFrame::Keyed {
+                kind: KeyedKind::Object,
+                entries,
+                ..
+            } => Value::Object(entries.into()),
             ValueFrame::Sequence {
                 kind: SequenceKind::Vector,
                 values,
@@ -299,10 +318,12 @@ impl<'notation> ValueFrame<'notation> {
                 values,
                 ..
             } => Value::Set(values.into_iter().collect()),
-            ValueFrame::Object { object, .. } => Value::Object(object.into()),
-            ValueFrame::Prefixed { prefix, value, .. } => {
-                prefix.wrap(value.expect("a prefix receives its value before finishing"))
-            }
+            ValueFrame::Tagged { tag, value, .. } => Value::Tagged {
+                tag,
+                value: value
+                    .expect("a tag receives its value before finishing")
+                    .into(),
+            },
         }
     }
 }
@@ -330,11 +351,13 @@ fn convert(notation: &Spanned<ENotation>) -> Result<Converted<'_>, ValueError> {
         ENotation::Float(FloatLiteral::NotANumber) => Value::NotANumber,
         ENotation::String(string) => Value::String(string.clone()),
         ENotation::Identifier(name) => Value::Identifier(name.clone()),
-        ENotation::Keyword(name) => Value::Keyword(name.clone()),
-        ENotation::List { elements, .. } => {
-            return Ok(Converted::Frame(ValueFrame::sequence(
-                SequenceKind::List,
+        ENotation::List {
+            elements, entries, ..
+        } => {
+            return Ok(Converted::Frame(ValueFrame::keyed(
+                KeyedKind::List,
                 elements,
+                entries,
             )));
         }
         ENotation::Vector { elements, .. } => {
@@ -350,22 +373,22 @@ fn convert(notation: &Spanned<ENotation>) -> Result<Converted<'_>, ValueError> {
             )));
         }
         ENotation::Object { entries } => {
-            return Ok(Converted::Frame(ValueFrame::Object {
-                remaining: entries.iter(),
-                object: BTreeMap::new(),
-                pending_key: None,
-            }));
+            return Ok(Converted::Frame(ValueFrame::keyed(
+                KeyedKind::Object,
+                &[],
+                entries,
+            )));
         }
         ENotation::Quoted { kind, notation } => {
-            return Ok(Converted::Frame(ValueFrame::Prefixed {
-                prefix: Prefix::Quote(*kind),
+            return Ok(Converted::Frame(ValueFrame::Tagged {
+                tag: kind.tag_name().to_string(),
                 notation: Some(notation),
                 value: None,
             }));
         }
         ENotation::Tagged { tag, notation } => {
-            return Ok(Converted::Frame(ValueFrame::Prefixed {
-                prefix: Prefix::Tag(tag.value.clone()),
+            return Ok(Converted::Frame(ValueFrame::Tagged {
+                tag: tag.value.clone(),
                 notation: Some(notation),
                 value: None,
             }));
@@ -438,9 +461,12 @@ impl Display for Value {
             Value::NotANumber => write!(formatter, "+nan.0"),
             Value::String(string) => write_string(formatter, string),
             Value::Identifier(name) => write_identifier(formatter, name),
-            Value::Keyword(name) => write!(formatter, "#:{name}"),
-            Value::List(elements) => {
-                pieces.sequence(elements.iter(), ')');
+            Value::List { elements, entries } => {
+                pieces.list(
+                    elements.iter(),
+                    entries.iter().map(|(key, value)| (key.as_str(), value)),
+                    ')',
+                );
                 write!(formatter, "(")
             }
             Value::Vector(elements) => {
@@ -455,13 +481,12 @@ impl Display for Value {
                 pieces.object(entries.iter().map(|(key, value)| (key.as_str(), value)));
                 write!(formatter, "{{")
             }
-            Value::Quoted { kind, value } => {
-                pieces.node(value);
-                write!(formatter, "{}", kind.prefix())
-            }
             Value::Tagged { tag, value } => {
                 pieces.node(value);
-                write!(formatter, "#^{tag} ")
+                match QuoteKind::from_tag_name(tag) {
+                    Some(kind) => write!(formatter, "{}", kind.prefix()),
+                    None => write!(formatter, "#:{tag} "),
+                }
             }
         })
     }

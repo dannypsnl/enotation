@@ -2,12 +2,12 @@ use std::io::{self, BufRead};
 
 use crate::line_index::LineIndex;
 use crate::parser::{
-    Input, ParseResult, atom, boolean, character, describe, expect_text, is_atom_character,
-    keyword, object_key, quote_kind, quoted_identifier, skip_until_datum_comment, spanned, string,
-    tag_name,
+    Atom, Input, ParseResult, Position, atom, boolean, character, describe, expect_text,
+    is_atom_character, object_key, quote_kind, quoted_identifier_or_label,
+    skip_until_datum_comment, spanned, string, tag_name,
 };
 use crate::stream::{CharactersUntilReadError, ReaderCharacters, StreamError};
-use crate::syntax::{Delimiter, QuoteKind, Scalar, Spanned};
+use crate::syntax::{Delimiter, QuoteKind, Scalar, Span, Spanned};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
@@ -63,6 +63,10 @@ impl Sequence {
         }
     }
 
+    fn accepts_labels(self) -> bool {
+        matches!(self, Sequence::List(_))
+    }
+
     fn container(self) -> Container {
         match self {
             Sequence::List(delimiter) => Container::List(delimiter),
@@ -80,8 +84,15 @@ enum ObjectProgress {
     AfterEntry,
 }
 
+enum ListProgress {
+    Positional,
+    AfterLabel(Spanned<String>),
+    AwaitingValue(String),
+    Named(String),
+}
+
 enum FrameState {
-    Sequence(Sequence),
+    Sequence(Sequence, ListProgress),
     Object(ObjectProgress),
     Prefixed,
     DatumComment,
@@ -229,7 +240,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         algebra: &mut Algebra,
     ) -> ParseResult<()> {
         let start = self.input.offset();
-        expect_text("#^")(&mut self.input)?;
+        expect_text("#:")(&mut self.input)?;
         let tag = spanned(tag_name)(&mut self.input)?;
         self.push_frame(
             run,
@@ -250,7 +261,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         self.open(
             run,
             algebra,
-            FrameState::Sequence(sequence),
+            FrameState::Sequence(sequence, ListProgress::Positional),
             sequence.container(),
             sequence.open(),
         )
@@ -285,11 +296,110 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
         Ok(())
     }
 
+    fn atom<Algebra: NotationAlgebra>(
+        &mut self,
+        run: &mut Run<Algebra::Partial, Algebra::Output>,
+        algebra: &mut Algebra,
+        parser: impl Fn(&mut Input<Source>) -> ParseResult<Atom>,
+    ) -> ParseResult<()> {
+        let start = self.input.position();
+        let Spanned { span, value } = spanned(parser)(&mut self.input)?;
+        let scalar = match value {
+            Atom::Scalar(scalar) => scalar,
+            Atom::Label(name) => {
+                let key = Spanned {
+                    span: Span {
+                        start: span.start,
+                        end: span.end - ':'.len_utf8(),
+                    },
+                    value: name,
+                };
+                return self.label(run, start, key);
+            }
+        };
+        if let Some(last_label) = Self::named_entries_so_far(run) {
+            return self.input.error_at(
+                start,
+                format!("positional element after named entry `{last_label}:`"),
+            );
+        }
+        let output = self.recording().then(|| {
+            algebra.scalar(Spanned {
+                span,
+                value: scalar,
+            })
+        });
+        run.step = Step::Completed(output);
+        Ok(())
+    }
+
+    fn label<Partial, Output>(
+        &mut self,
+        run: &mut Run<Partial, Output>,
+        start: Position,
+        key: Spanned<String>,
+    ) -> ParseResult<()> {
+        let Some(Frame {
+            state: FrameState::Sequence(sequence, progress),
+            ..
+        }) = run.frames.last_mut()
+        else {
+            return self.label_outside_list(start, &key);
+        };
+        if !sequence.accepts_labels() {
+            return self.label_outside_list(start, &key);
+        }
+        if let ListProgress::AwaitingValue(name) = progress {
+            return self.input.error_at(
+                start,
+                format!(
+                    "expected a value for `{name}:`, found label `{}:`",
+                    key.value
+                ),
+            );
+        }
+        *progress = ListProgress::AfterLabel(key);
+        Ok(())
+    }
+
+    fn label_outside_list(&self, start: Position, key: &Spanned<String>) -> ParseResult<()> {
+        self.input.error_at(
+            start,
+            format!("label `{}:` is allowed only in a list", key.value),
+        )
+    }
+
+    fn named_entries_so_far<Partial, Output>(run: &Run<Partial, Output>) -> Option<String> {
+        match run.frames.last() {
+            Some(Frame {
+                state: FrameState::Sequence(_, ListProgress::Named(last_label)),
+                ..
+            }) => Some(last_label.clone()),
+            _ => None,
+        }
+    }
+
+    fn begins_atom(&mut self) -> bool {
+        match self.input.peek() {
+            Some('|') => true,
+            Some('#') => self.input.peek_nth(1) == Some('%'),
+            Some(start) => is_atom_character(start),
+            None => false,
+        }
+    }
+
     fn begin<Algebra: NotationAlgebra>(
         &mut self,
         run: &mut Run<Algebra::Partial, Algebra::Output>,
         algebra: &mut Algebra,
     ) -> ParseResult<()> {
+        if !self.begins_atom()
+            && let Some(last_label) = Self::named_entries_so_far(run)
+        {
+            return self.input.error(format!(
+                "positional element after named entry `{last_label}:`"
+            ));
+        }
         match self.input.peek() {
             Some('(') => self.open_sequence(run, algebra, Sequence::List(Delimiter::Parenthesis)),
             Some('[') => self.open_sequence(run, algebra, Sequence::List(Delimiter::Bracket)),
@@ -302,9 +412,7 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
             ),
             Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
             Some('"') => self.scalar(run, algebra, string),
-            Some('|') => self.scalar(run, algebra, |input| {
-                quoted_identifier(input).map(Scalar::Identifier)
-            }),
+            Some('|') => self.atom(run, algebra, quoted_identifier_or_label),
             Some('#') => match self.input.peek_nth(1) {
                 Some('(') => {
                     self.open_sequence(run, algebra, Sequence::Vector(Delimiter::Parenthesis))
@@ -313,12 +421,11 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
                 Some('{') => self.open_sequence(run, algebra, Sequence::Set),
                 Some('\'' | '`' | ',') => self.open_quoted(run, algebra),
                 Some('\\') => self.scalar(run, algebra, character),
-                Some('%') => self.scalar(run, algebra, atom),
-                Some('^') => self.open_tagged(run, algebra),
-                Some(':') => self.scalar(run, algebra, keyword),
+                Some('%') => self.atom(run, algebra, atom),
+                Some(':') => self.open_tagged(run, algebra),
                 _ => self.scalar(run, algebra, boolean),
             },
-            Some(start) if is_atom_character(start) => self.scalar(run, algebra, atom),
+            Some(start) if is_atom_character(start) => self.atom(run, algebra, atom),
             Some(unexpected) => self.input.error(format!("unexpected `{unexpected}`")),
             None => self.input.error("unexpected end of input"),
         }
@@ -357,8 +464,29 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
             return Ok(());
         };
         match &mut frame.state {
-            FrameState::Sequence(sequence) => {
+            FrameState::Sequence(sequence, progress) => {
                 let close = sequence.close();
+                if let ListProgress::AfterLabel(key) = progress {
+                    let found = self.input.peek();
+                    if found.is_none() || found == Some(close) {
+                        return self.input.error(format!(
+                            "expected a value for `{}:`, found {}",
+                            key.value,
+                            describe(found)
+                        ));
+                    }
+                    let name = key.value.clone();
+                    let ListProgress::AfterLabel(key) =
+                        std::mem::replace(progress, ListProgress::AwaitingValue(name))
+                    else {
+                        unreachable!("progress is after a label");
+                    };
+                    if let Some(partial) = &mut frame.partial {
+                        algebra.key(partial, key);
+                    }
+                    run.step = Step::Begin;
+                    return Ok(());
+                }
                 match self.input.peek() {
                     Some(next) if next == close => {
                         self.close_after_peeked_closer(run, algebra);
@@ -464,7 +592,10 @@ impl<Source: Iterator<Item = char>> Machine<Source> {
             return output;
         };
         match &mut frame.state {
-            FrameState::Sequence(_) => {
+            FrameState::Sequence(_, progress) => {
+                if let ListProgress::AwaitingValue(name) = progress {
+                    *progress = ListProgress::Named(std::mem::take(name));
+                }
                 if let (Some(partial), Some(child)) = (&mut frame.partial, output) {
                     algebra.give(partial, child);
                 }
